@@ -155,7 +155,12 @@ pub struct Studio {
     gain: f64,
     /// Louder while starting.
     lift: f64,
+    /// Frames since the engine fell asleep.
+    quiet: u32,
 }
+
+/// Frames until the echo of an engine that fell asleep is gone, 5 s: the room loses 20% every 0.04 s.
+const TAIL: u32 = 5 * crate::OUTPUT_RATE;
 
 impl Default for Studio {
     fn default() -> Self {
@@ -180,6 +185,7 @@ impl Studio {
             env: 0.0,
             gain: 0.3,
             lift: 1.0,
+            quiet: 0,
         }
     }
 
@@ -235,6 +241,11 @@ impl Studio {
                 let x = e.step();
                 let [hl, hr, hi] = e.hiss_delta;
                 self.decimator.push([x.ex_l, x.ex_r, x.intake, x.mech, e.road, e.wind, hl, hr, hi]);
+            }
+            self.quiet = if e.asleep() { self.quiet.saturating_add(1) } else { 0 };
+            if self.quiet > TAIL {
+                *frame = [0.0; 2];
+                continue;
             }
             let [ex_l, ex_r, intake, mech, road, wind, hiss_l, hiss_r, hiss_in] = self.decimator.read();
 

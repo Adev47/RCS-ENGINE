@@ -38,7 +38,7 @@ fn main() -> Result<(), engine_sound::SpecError> {
         let running = cost(&mut e, &mut studio, 1.0);
         e.release();
         e.toggle_ignition();
-        cost(&mut e, &mut studio, 2.0);
+        cost(&mut e, &mut studio, 2.0); // until it sleeps and the echo is gone
         let off = cost(&mut e, &mut studio, 1.0);
         println!("{:<22} {calibrate:6.0} ms {build:4.1} ms   {running:5.1} %  {off:5.1} %", spec.name);
     }

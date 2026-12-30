@@ -56,7 +56,7 @@ static int autoRender(const EngineSpec& spec, int mic, double seconds, const cha
 static int holdRender(const EngineSpec& spec, int mic, const char* path) {
     Engine e(spec, true, 3); Studio st; st.mic = mic; e.warmStart();
     std::vector<float> buf(800 * 2), all;
-    for (int u = 0; u < 330; ++u) {
+    for (int u = 0; u < 600; ++u) {
         if (u < 240) {
             const double sweep = 0.5 - 0.5 * std::cos(2 * PI * u / 150);
             e.hold(spec.idle + (spec.redline - spec.idle) * 0.95 * sweep, u % 90 < 45 ? 0.9 : 0.1, u % 50 > 46, true, 1.0 / 60);

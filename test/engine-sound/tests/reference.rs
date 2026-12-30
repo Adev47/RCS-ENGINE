@@ -58,7 +58,7 @@ fn hold_render(mut e: Engine, mic: Mic) -> Vec<f32> {
     studio.set_mic(mic);
     e.warm_start();
     let (idle, redline) = (e.spec().idle, e.spec().redline);
-    let mut all = vec![0.0; 330 * 1600];
+    let mut all = vec![0.0; 600 * 1600];
     for (u, buf) in all.chunks_mut(1600).enumerate() {
         if u < 240 {
             let sweep = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * u as f64 / 150.0).cos();

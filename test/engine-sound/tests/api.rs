@@ -105,6 +105,33 @@ fn hostile_controls_do_no_harm() {
 }
 
 #[test]
+fn a_stopped_engine_sleeps_and_wakes() {
+    let mut e = Engine::new(v8(), 0).unwrap();
+    let mut studio = Studio::new();
+    let mut play = |e: &mut Engine, seconds: f64| {
+        let mut all = vec![0.0; (seconds * 48_000.0) as usize * 2];
+        studio.render(e, &mut all);
+        all
+    };
+    e.warm_start();
+    play(&mut e, 2.0);
+    e.toggle_ignition();
+    let stopping = play(&mut e, 9.0);
+    assert!(stopping[..9600].iter().any(|x| x.abs() > 0.01));
+    assert!(stopping[stopping.len() - 9600..].iter().all(|x| *x == 0.0));
+    e.toggle_ignition();
+    let started = play(&mut e, 4.0);
+    assert!(is_sound(&started) && started.iter().any(|x| x.abs() > 0.05));
+    assert!(e.telemetry().running && (e.rpm() - 680.0).abs() < 200.0, "{}", e.rpm());
+    // A parked car whose key turns itself, through cold_start().
+    e.toggle_ignition();
+    play(&mut e, 9.0);
+    e.cold_start();
+    play(&mut e, 6.0);
+    assert!(e.telemetry().running);
+}
+
+#[test]
 fn unknown_cylinder_is_an_error() {
     let mut e = Engine::new(v8(), 0).unwrap();
     assert_eq!(e.set_firing(7, false), Ok(()));

@@ -602,6 +602,10 @@ impl Engine {
         self.pedals();
         self.gearbox();
         self.controls();
+        if self.asleep() {
+            self.sleep();
+            return Signals::default();
+        }
         let d_theta = self.omega * DT; // crank radians this step
         self.theta_deg += d_theta * (180.0 / PI);
         if self.theta_deg >= self.cycle {
@@ -694,6 +698,39 @@ impl Engine {
         }
         *inlet *= still;
         out
+    }
+
+    /// Switched off, standing still and faded out: there is nothing left to hear.
+    pub(crate) fn asleep(&self) -> bool {
+        !self.ignition && self.still <= 0.0 && self.omega <= 1.0
+    }
+
+    /// One step without the gas and its noise. The original keeps simulating them in silence, and the ever
+    /// smaller numbers make that cost more than a running engine. The car can still roll.
+    fn sleep(&mut self) {
+        self.hiss_delta = [0.0; 3];
+        self.hiss_blend = 0.0;
+        self.road = 0.0;
+        self.wind = 0.0;
+        self.cranked = 0.0;
+        self.ex_flow = 0.0;
+        for b in &mut self.banks {
+            b.fuel = 0.0; // evaporated, or it would pop at the next start
+        }
+        self.step_crank(0.0);
+        for x in [
+            &mut self.thr_lp,
+            &mut self.rate_lp,
+            &mut self.alpha,
+            &mut self.torque_lp,
+            &mut self.show_t,
+            &mut self.accel,
+            &mut self.heat,
+        ] {
+            if x.abs() < 1e-30 {
+                *x = 0.0;
+            }
+        }
     }
 
     /// The first burns skip the muffler.
