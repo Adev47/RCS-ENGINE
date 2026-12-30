@@ -199,6 +199,11 @@ impl ReductionDrive {
         };
     }
 
+    /// Its last sounds are over.
+    pub(super) fn stop(&mut self) {
+        self.active = false;
+    }
+
     /// Torque at the crank.
     pub(super) fn step(&mut self, s: &EngineSpec, omega: f64, cold: f64, key: bool) -> f64 {
         if !self.active {

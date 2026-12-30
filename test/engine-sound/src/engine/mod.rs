@@ -717,8 +717,13 @@ impl Engine {
         for b in &mut self.banks {
             b.fuel = 0.0; // evaporated, or it would pop at the next start
         }
+        if !self.cranking() {
+            self.drive.stop();
+        }
         self.step_crank(0.0);
+        // These fade towards 0 without ever reaching it.
         for x in [
+            &mut self.omega,
             &mut self.thr_lp,
             &mut self.rate_lp,
             &mut self.alpha,
