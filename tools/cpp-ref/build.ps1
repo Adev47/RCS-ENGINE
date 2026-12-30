@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Source,
     [string]$Out = "$PSScriptRoot\..\..\local\ref",
-    [int[]]$Engines = @(1),
+    [int[]]$Engines = 1..34,
     [int]$Seconds = 48   # long enough for every gear; even, so that it is whole blocks
 )
 $ErrorActionPreference = 'Stop'
