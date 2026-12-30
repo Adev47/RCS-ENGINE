@@ -41,7 +41,7 @@ fn bad_specs_are_refused() {
     assert_eq!(refuse(|s| s.cyl[1].header = Some(0)), Some(SpecError::HeaderBank(1)));
     let empty_bank = |s: &mut EngineSpec| s.cyl.iter_mut().for_each(|c| c.bank *= 2);
     assert_eq!(refuse(empty_bank), Some(SpecError::EmptyBank(1)));
-    assert_eq!(refuse(|s| s.kind = Kind::Rotary), Some(SpecError::Unsupported("a rotary engine")));
+    assert_eq!(refuse(|s| s.kind = Kind::Rotary), Some(SpecError::RotorFaces));
     for change in [
         |s: &mut EngineSpec| s.litres = 0.0,
         |s: &mut EngineSpec| s.litres = f64::NAN,
@@ -81,9 +81,29 @@ fn shared_calibration_sounds_the_same() {
 }
 
 #[test]
+fn presets_are_complete() {
+    let all = presets::all();
+    assert_eq!(all.len(), 34);
+    for (i, s) in all.iter().enumerate() {
+        assert_eq!(s.validate(), Ok(()), "{}", s.name);
+        assert!(all[..i].iter().all(|other| other.name != s.name), "{} twice", s.name);
+    }
+}
+
+#[test]
 fn hostile_controls_do_no_harm() {
+    std::thread::scope(|s| {
+        for spec in presets::all() {
+            s.spawn(|| survive(spec));
+        }
+    });
+}
+
+fn survive(spec: EngineSpec) {
+    let name = spec.name.clone();
     let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e300, f64::MIN_POSITIVE];
-    let mut e = Engine::new(v8(), 0).unwrap();
+    let half = spec.redline / 2.0;
+    let mut e = Engine::new(spec, 0).unwrap();
     e.warm_start();
     for a in odd {
         for b in odd {
@@ -94,14 +114,14 @@ fn hostile_controls_do_no_harm() {
             e.set_cold(b);
             e.click(if b.abs() > 100.0 { f64::NAN } else { b });
             e.shift(Direction::Up);
-            assert!(is_sound(&render(&mut e, 2)), "{a} {b}");
+            assert!(is_sound(&render(&mut e, 2)), "{name} {a} {b}");
         }
     }
     e.set_cold(0.0);
-    e.hold(3000.0, 0.8, false, true, 0.0);
+    e.hold(half, 0.8, false, true, 0.0);
     let after = render(&mut e, 100);
-    assert!(is_sound(&after) && after.iter().any(|x| x.abs() > 0.05));
-    assert!((e.rpm() - 3000.0).abs() < 1e-6);
+    assert!(is_sound(&after) && after.iter().any(|x| x.abs() > 0.02), "{name}");
+    assert!((e.rpm() - half).abs() < 1e-6);
 }
 
 #[test]

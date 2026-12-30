@@ -2,6 +2,7 @@
 
 use super::{Bank, Engine, Header};
 use crate::math::{DT, clamp, max, min, smooth01};
+use crate::spec::Kind;
 
 /// How the tailpipes sound in this step.
 #[derive(Clone, Copy)]
@@ -45,8 +46,9 @@ impl Engine {
     pub(super) fn step_exhaust(&mut self) -> (f64, f64) {
         self.ex_flow -= self.ex_flow * DT * 6.0;
         let turning = self.starter > 0.0 || self.catch_t > 0.0;
-        let fading = |now: f64, seconds: f64, plain: bool| {
-            if plain {
+        let steady = self.plain || self.spec.diesel;
+        let fading = |now: f64, seconds: f64| {
+            if steady {
                 0.0
             } else if turning {
                 1.0
@@ -55,14 +57,24 @@ impl Engine {
             }
         };
         // 0 with no flow, 1 from about 70% of the redline at full load.
-        self.fresh = fading(self.fresh, 1.5, self.plain);
-        self.hushed = fading(self.hushed, self.spec.hiss_back, self.plain);
+        self.fresh = fading(self.fresh, 1.5);
+        self.hushed = fading(self.hushed, self.spec.hiss_back);
         let pull = clamp(self.ex_flow / self.rush_ref, 0.0, 1.0);
-        let load = if self.in_cabin || self.plain { 1.0 } else { max(pull, self.fresh) };
+        let load =
+            if self.in_cabin || self.plain || self.spec.pump_injector { 1.0 } else { max(pull, self.fresh) };
         if !self.plain {
             self.loose += (self.spec.bare * clamp(2.0 * pull - 1.0, 0.0, 1.0) - self.loose) * DT / 0.4;
         }
-        self.ease = if self.plain { 0.0 } else { 1.0 - self.fresh };
+        // A diesel knocks and hisses in full, except rolling along with little gas.
+        self.ease = if self.plain {
+            0.0
+        } else if !self.spec.diesel {
+            1.0 - self.fresh
+        } else if self.in_cabin {
+            0.0
+        } else {
+            clamp(self.vel / 5.0, 0.0, 1.0) * clamp(2.0 - 2.0 * load, 0.0, 1.0)
+        };
         // Turbulence grows faster than the flow and gets brighter with it. Some is always left, but it takes
         // 2 s to build up after a start.
         self.warm = if self.plain {
@@ -75,6 +87,9 @@ impl Engine {
         let least = 0.20 + 0.24 * self.warm;
         self.calm += (least + (1.0 - least) * load * load - self.calm) * DT / 0.15;
         self.rush = load + self.ease * (self.calm - load);
+        if self.spec.pump_injector && !self.mute_extras {
+            self.rush += self.injector.running * (0.09 + 0.59 * pull - self.rush);
+        }
         // Only a little air moves before the first burn.
         self.air += ((if self.catch_t > 0.0 { 0.3 } else { 1.0 }) - self.air) * DT * 20.0;
         self.rush *= self.air;
@@ -252,7 +267,11 @@ impl Engine {
         // Limited so it never exceeds a strong blowdown pulse.
         let swell = (b.pop_env - 0.25 * b.pop_tail) * b.pop_rise;
         // Softer right after a start and near idle.
-        let near_idle = if self.plain { 1.0 } else { clamp(self.rpm() / self.spec.idle - 1.0, 0.3, 1.0) };
+        let near_idle = if self.plain || self.is(Kind::Rotary) {
+            1.0
+        } else {
+            clamp(self.rpm() / self.spec.idle - 1.0, 0.3, 1.0)
+        };
         clamp(b.pop_amp * 1.25 * swell, -0.25, 0.60)
             * (1.0 + 0.5 * self.rng.bi())
             * (0.25 + 0.75 * self.warm)

@@ -11,10 +11,12 @@
 
 use engine_sound::{AutoDriver, Engine, Mic, Studio, presets};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const MICS: [Mic; 3] = [Mic::Outside, Mic::EngineBay, Mic::Cabin];
 
-fn reference(scene: &str, engine: usize, mic: usize) -> (String, Vec<f32>) {
+fn reference(scene: &str, engine: usize, mic: usize) -> Vec<f32> {
     let name = format!("{scene}_{engine}_{mic}.f32");
     let dir = std::env::var_os("ENGINE_SOUND_REF").map_or_else(
         || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../local/ref")),
@@ -22,17 +24,18 @@ fn reference(scene: &str, engine: usize, mic: usize) -> (String, Vec<f32>) {
     );
     let path = dir.join(&name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    (name, bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
-fn compare(name: &str, ours: &[f32], theirs: &[f32]) {
-    assert_eq!(ours.len(), theirs.len(), "{name}");
-    let first = ours.iter().zip(theirs).position(|(a, b)| a.to_bits() != b.to_bits());
+/// Ok: how much was identical. Err: where the first difference is.
+fn compare(ours: &[f32], theirs: &[f32]) -> Result<String, String> {
+    assert_eq!(ours.len(), theirs.len());
+    assert!(theirs.iter().any(|x| x.abs() > 0.05), "the reference is silent");
+    let Some(i) = ours.iter().zip(theirs).position(|(a, b)| a.to_bits() != b.to_bits()) else {
+        return Ok(format!("{} identical", ours.len()));
+    };
     let worst = ours.iter().zip(theirs).fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
-    match first {
-        None => println!("{name}: {} samples identical", ours.len()),
-        Some(i) => panic!("{name}: first difference at {:.4} s, largest {worst}", i as f64 / 96_000.0),
-    }
+    Err(format!("first at {:.4} s, largest {worst}", i as f64 / 96_000.0))
 }
 
 /// The same as `autoRender` in tools/cpp-ref/ref.cpp.
@@ -81,23 +84,41 @@ fn hold_render(mut e: Engine, mic: Mic) -> Vec<f32> {
     all
 }
 
+/// Every engine and microphone, on half of the cores. ENGINE_SOUND_ENGINES="1,33" picks a few.
 #[test]
 #[ignore = "needs renders of the original C++, see the top of this file"]
 fn renders_are_identical() {
+    let specs = presets::all();
+    let picked: Vec<usize> = match std::env::var("ENGINE_SOUND_ENGINES") {
+        Ok(list) => list.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+        Err(_) => (1..=specs.len()).collect(),
+    };
+    let jobs: Vec<(usize, usize)> = picked.iter().flat_map(|n| [(*n, 0), (*n, 1), (*n, 2)]).collect();
+    let next = AtomicUsize::new(0);
+    let report = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for (i, spec) in presets::all().into_iter().enumerate() {
-            for (m, mic) in MICS.into_iter().enumerate() {
-                let spec = spec.clone();
-                s.spawn(move || {
-                    let n = i + 1;
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)) {
+            s.spawn(|| {
+                while let Some(&(n, m)) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    let (spec, mic) = (&specs[n - 1], MICS[m]);
+                    let theirs = reference("auto", n, m);
                     let e = Engine::new(spec.clone(), 0).unwrap();
-                    let (name, theirs) = reference("auto", n, m);
-                    compare(&name, &auto_render(e, mic, theirs.len() / 2), &theirs);
-                    let e = Engine::new(spec, 3).unwrap();
-                    let (name, theirs) = reference("hold", n, m);
-                    compare(&name, &hold_render(e, mic), &theirs);
-                });
-            }
+                    let auto = compare(&auto_render(e, mic, theirs.len() / 2), &theirs);
+                    let theirs = reference("hold", n, m);
+                    let e = Engine::new(spec.clone(), 3).unwrap();
+                    let hold = compare(&hold_render(e, mic), &theirs);
+                    report.lock().unwrap().push((n, m, auto, hold));
+                }
+            });
         }
     });
+    let mut report = report.into_inner().unwrap();
+    report.sort_by_key(|r| (r.0, r.1));
+    let mut failed = false;
+    for (n, m, auto, hold) in report {
+        failed |= auto.is_err() || hold.is_err();
+        let text = |r: Result<String, String>| r.unwrap_or_else(|e| format!("DIFFERENT: {e}"));
+        println!("{n:2} {:<20} mic {m}  auto {}  hold {}", specs[n - 1].name, text(auto), text(hold));
+    }
+    assert!(!failed);
 }

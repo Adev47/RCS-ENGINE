@@ -31,7 +31,7 @@ impl Engine {
     pub(super) fn step_intake(&mut self, runner_flow: f64) -> f64 {
         self.duct.arrive(1.0, 1.0);
         // The duct's engine end is at the throttle, its far end is the open inlet.
-        let open = min(1.0, 0.0004 + self.idle_air + self.thr.powf(1.7));
+        let open = if self.spec.diesel { 1.0 } else { min(1.0, 0.0004 + self.idle_air + self.thr.powf(1.7)) };
         let plenum = Volume { p: self.p_plenum, t: 320.0, v: self.v_pl };
         let area = self.a_thr * open;
         let before = PATM + self.boost + 2.0 * self.duct.out_b;

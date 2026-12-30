@@ -21,20 +21,28 @@ impl Engine {
     }
 
     pub(super) fn step_mechanical(&mut self, knock: f64) -> f64 {
-        let knocks = self.knock_hp.hp(knock) * 2.2e-4;
+        let k = self.knock_hp.hp(knock) * 2.2e-4;
         self.clunk -= self.clunk * DT * 420.0;
+        let (knocks, ring, low) = if self.spec.diesel && !self.plain && !self.spec.pump_injector {
+            self.diesel_knock(k)
+        } else {
+            (k, 0.0, 1.0)
+        };
         // The original draws both numbers in one expression, which leaves their order to the compiler. MSVC and
         // GCC take the tick first.
         let tick_noise = self.rng.bi();
         let clunk_noise = self.rng.bi();
-        let ex = (knocks + self.tick_lp.lp(self.tick * (0.6 + tick_noise)) * 2.0)
+        let ex = (knocks + self.tick_lp.lp(self.tick * (0.6 + tick_noise)) * 2.0) * low
             + self.clunk * (0.7 + 0.6 * clunk_noise);
         self.tick -= self.tick * DT * 2600.0;
         let [r0, r1, r2] = &mut self.res;
-        let y = r0.run(ex) * 1.2 + r1.run(ex) + r2.run(ex) * 0.8;
+        let y = ring + r0.run(ex) * 1.2 + r1.run(ex) + r2.run(ex) * 0.8;
         let mut mech = self.mech_lp.lp(y) * self.g_mech * self.spec.mech_level;
         if self.mute_extras {
             return mech;
+        }
+        if self.spec.pump_injector {
+            mech = self.injector_sound(mech);
         }
 
         if self.spec.chatter > 0.0 {
@@ -47,13 +55,13 @@ impl Engine {
             let quiet = min(1.0, self.spec.idle / self.rpm());
             let y = 3.0 * self.spec.chatter * quiet * self.link * self.chain.bi();
             let [a, b] = &mut self.links;
-            mech += a.run(y) + 0.8 * b.run(y);
+            mech += (a.run(y) + 0.8 * b.run(y)) * if self.kick { self.puffing } else { 1.0 };
         }
         mech += self.starter_sound();
         if self.spec.dry_clutch > 0.0 {
             mech += self.clutch_rattle();
         }
-        if self.spec.gear_whine > 0.0 && self.gear > 0 {
+        if self.spec.gear_whine > 0.0 && self.gear > 0 && !self.spec.propeller {
             // straight-cut gears
             self.ph_gear += self.wheel * self.g_top * (1.6 + 0.12 * f64::from(self.gear)) * 7.0 * DT;
             if self.ph_gear > 2.0 * PI {
@@ -94,8 +102,13 @@ impl Engine {
         } else {
             1.0
         };
-        let sound = self.drive.sound(self.omega, &mut self.grit, self.spec.starter_gear);
-        let y = self.spec.start_loud * (gain * self.drive.coast_gain * sound);
+        let sound = if self.kick {
+            self.boot.sound(&mut self.grit)
+        } else {
+            gain * self.drive.coast_gain
+                * self.drive.sound(self.omega, &mut self.grit, self.spec.starter_gear)
+        };
+        let y = self.spec.start_loud * sound;
         self.cranked = if self.spec.starter_dull > 0.0 { self.dull_lp.lp(y) } else { y };
         self.cranked
     }

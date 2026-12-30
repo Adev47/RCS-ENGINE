@@ -382,8 +382,8 @@ pub enum SpecError {
     HeaderGap(usize),
     /// This cylinder shares a header with a cylinder of another bank.
     HeaderBank(usize),
-    /// Not ported to Rust yet.
-    Unsupported(&'static str),
+    /// A rotary needs three faces, so three `cyl` entries, per rotor.
+    RotorFaces,
 }
 
 impl fmt::Display for SpecError {
@@ -398,7 +398,7 @@ impl fmt::Display for SpecError {
             Self::EmptyBank(bank) => write!(f, "bank {bank} has no cylinder"),
             Self::HeaderGap(cyl) => write!(f, "cylinder {cyl} skips a header number"),
             Self::HeaderBank(cyl) => write!(f, "cylinder {cyl} shares a header with another bank"),
-            Self::Unsupported(what) => write!(f, "{what} is not supported yet"),
+            Self::RotorFaces => write!(f, "a rotary needs three cylinder entries per rotor"),
         }
     }
 }
@@ -424,6 +424,9 @@ impl EngineSpec {
         if self.cyl.is_empty() || self.cyl.len() > Self::MAX_CYLINDERS {
             return Err(SpecError::CylinderCount(Self::MAX_CYLINDERS));
         }
+        if self.kind == Kind::Rotary && !self.cyl.len().is_multiple_of(3) {
+            return Err(SpecError::RotorFaces);
+        }
         if self.exhaust.is_empty() {
             return Err(SpecError::NoExhaust);
         }
@@ -439,7 +442,7 @@ impl EngineSpec {
         range("compression", self.compression, 1.5, 40.0)?;
         range("rod_ratio", self.rod_ratio, 0.6, 20.0)?;
         range("idle", self.idle, 10.0, 50_000.0)?;
-        range("redline", self.redline, self.idle * 1.1, 100_000.0)?;
+        range("redline", self.redline, self.idle * if self.diesel { 1.5 } else { 1.1 }, 100_000.0)?;
         range("inertia", self.inertia, 1e-5, 1e4)?;
         range("breath", self.breath, 0.01, 20.0)?;
         range("burn_dur", self.burn_dur, 1.0, 360.0)?;
@@ -458,9 +461,11 @@ impl EngineSpec {
         range("spool", self.spool, 0.01, 100.0)?;
         let boost_floor = if self.blown == Blown::None { 0.0 } else { 0.01 };
         range("boost_bar", self.boost_bar, boost_floor, 10.0)?;
-        range("evo", self.evo, 0.0, 720.0)?;
+        // A two-stroke's ports close as far after bottom dead centre as they open before it.
+        let ports = if self.kind == Kind::TwoStroke { 179.0 } else { 720.0 };
+        range("evo", self.evo, 0.0, ports)?;
         range("evc", self.evc, 0.0, 720.0)?;
-        range("ivo", self.ivo, 0.0, 720.0)?;
+        range("ivo", self.ivo, 0.0, ports)?;
         range("ivc", self.ivc, 0.0, 720.0)?;
         for hz in self.block {
             range("block", hz, 10.0, 40_000.0)?;

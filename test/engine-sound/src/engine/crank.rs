@@ -2,19 +2,28 @@
 
 use super::Engine;
 use crate::math::{DT, PI, clamp, max, min, smooth01};
+use crate::spec::{Blown, Kind};
 
 impl Engine {
     pub(super) fn step_crank(&mut self, gas_torque: f64) {
         let n = self.omega * 60.0 / (2.0 * PI) / self.spec.redline;
-        let vol = self.spec.litres * 1e-3;
+        let vol = self.spec.litres * 1e-3 * if self.is(Kind::Rotary) { 2.0 } else { 1.0 };
         let fmep = (0.55 + 0.45 * n + 0.75 * n * n) * 1e5 * self.spec.friction;
-        let drag = fmep * vol / (4.0 * PI);
+        let strokes = if self.is(Kind::TwoStroke) { 2.0 * PI } else { 4.0 * PI };
+        let mut drag = fmep * vol / strokes;
+        if self.spec.blown == Blown::Roots {
+            drag += 0.10 * self.boost * vol / strokes * 4.0;
+        }
         let mut t = gas_torque;
         t -= if self.omega > 0.5 { drag } else { drag * self.omega * 2.0 };
 
         let cranking = self.cranking();
         if self.spec.reduction_start {
-            t += self.drive.step(&self.spec, self.omega, self.cold, cranking);
+            t += if self.kick {
+                self.boot.step(self.omega, self.cold, cranking)
+            } else {
+                self.drive.step(&self.spec, self.omega, self.cold, cranking)
+            };
         } else if cranking {
             let free = 33.75 - 10.5 * self.cold; // rad/s, slower when cold
             t += max(0.0, free - self.omega) * self.peak_torque * (0.09 - 0.022 * self.cold);
@@ -22,8 +31,14 @@ impl Engine {
         self.torque_lp += (t - self.torque_lp) * DT * 14.0;
         self.show_t += (t - self.show_t) * DT * 5.0;
 
-        let load = self.clutch_torque();
-        self.step_car(load * self.ratio(self.gear) * 0.94);
+        let load = if self.spec.propeller {
+            let wr = self.spec.redline * 0.97 * 2.0 * PI / 60.0;
+            self.peak_torque * 0.92 * (self.omega / wr) * (self.omega / wr)
+        } else {
+            let load = self.clutch_torque();
+            self.step_car(load * self.ratio(self.gear) * 0.94);
+            load
+        };
         if !self.hold_rpm {
             self.omega = max(0.0, self.omega + (t - load) / self.spec.inertia * DT);
         } else if self.glide_t > 0.0 {

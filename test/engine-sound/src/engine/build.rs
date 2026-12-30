@@ -1,12 +1,16 @@
 //! Construction and level calibration.
 
 use super::airflow::Airflow;
+use super::blower::Blower;
+use super::diesel::PumpInjector;
+use super::flap::Flap;
 use super::starter::ReductionDrive;
+use super::two_stroke::KickStart;
 use super::{Bank, Cylinder, Engine, Header, Pulse};
 use crate::dsp::{Biquad, Delay, OnePole, Rng};
 use crate::math::{DT, PATM, PI, RGAS, SR, clamp, lp_coef, max};
 use crate::pipe::{Pipe, PipeShape};
-use crate::spec::{Blown, EngineSpec, Kind, SpecError};
+use crate::spec::{EngineSpec, Kind, SpecError};
 
 /// Loudness and air drag of an engine model, measured on a virtual dyno.
 ///
@@ -33,6 +37,7 @@ impl Calibration {
         t.gas_target = 1.0;
         t.pedal = 1.0;
         t.heat = 1.0;
+        t.blower.turbo = 1.0;
         t.cold = 0.0;
         t.omega = spec.redline * 0.7 * 2.0 * PI / 60.0;
         t.spec.ex_level = 1.0;
@@ -87,19 +92,6 @@ impl Engine {
 
     fn uncalibrated(spec: EngineSpec, seed: u32) -> Result<Self, SpecError> {
         spec.validate()?;
-        for (missing, what) in [
-            (spec.kind == Kind::TwoStroke, "a two-stroke"),
-            (spec.kind == Kind::Rotary, "a rotary engine"),
-            (spec.diesel, "a diesel"),
-            (spec.pump_injector, "a pump injector"),
-            (spec.blown != Blown::None, "forced induction"),
-            (spec.propeller, "a propeller"),
-            (spec.flap, "a loose flap"),
-        ] {
-            if missing {
-                return Err(SpecError::Unsupported(what));
-            }
-        }
 
         // An odd multiplier never gives 0.
         let odd = seed.wrapping_mul(2).wrapping_add(1);
@@ -110,16 +102,21 @@ impl Engine {
 
         let n = spec.cyl.len();
         let cycle = spec.cycle();
-        let norm = 1.0;
-        let vd = spec.litres * 1e-3 / n as f64;
+        let rotary = spec.kind == Kind::Rotary;
+        let norm = if rotary { 720.0 / 1080.0 } else { 1.0 };
+        // Three faces per rotor.
+        let vd = spec.litres * 1e-3 / if rotary { n as f64 / 3.0 } else { n as f64 };
         let vc = vd / (spec.compression - 1.0);
         let bore = (4.0 * vd * spec.bore_stroke / PI).cbrt();
         let piston_a = PI * bore * bore / 4.0;
         let crank_r = vd / piston_a / 2.0;
         let rod_l = crank_r * 2.0 * spec.rod_ratio;
-        let breathers = n as f64;
+        let breathers = if rotary { (n / 3) as f64 } else { n as f64 };
         // Few cylinders share a throttle poorly (their intake strokes do not overlap), so it must be larger.
-        let a_thr = 0.085 * piston_a * breathers * spec.breath * max(1.0, 4.0 / breathers).powf(0.7);
+        let mut a_thr = 0.085 * piston_a * breathers * spec.breath * max(1.0, 4.0 / breathers).powf(0.7);
+        if spec.kind == Kind::TwoStroke {
+            a_thr *= 1.4;
+        }
 
         let (c_ex, rho_ex, c_in, rho_in) = (575.0, 0.40, 345.0, 1.19);
         let nb = spec.cyl.iter().map(|c| c.bank + 1).max().unwrap_or(1);
@@ -127,7 +124,7 @@ impl Engine {
         let header_area = PI * spec.header_dia * spec.header_dia / 4.0;
         let mut headers: Vec<Header> = Vec::with_capacity(n);
         let mut cyls: Vec<Cylinder> = Vec::with_capacity(n);
-        let geometry = Geometry { vc, crank_r, rod_l, piston_a };
+        let geometry = Geometry { rotary, vd, vc, crank_r, rod_l, piston_a };
         for s in &spec.cyl {
             let trim = 1.0 + 0.012 * rng.bi();
             let v = geometry.volume((cycle - s.fire_deg) * norm);
@@ -169,10 +166,13 @@ impl Engine {
                 xb: 0.0,
                 burn_start: 0.0,
                 burn_dur: 50.0,
+                premixed: 0.0,
+                flash: 5.0,
                 burning: false,
                 fires: true,
                 ux: 0.0,
                 trim,
+                pcc: PATM,
                 last_ph: 0.0,
                 runner,
             });
@@ -236,7 +236,10 @@ impl Engine {
         }
 
         let [b0, b1, b2] = spec.block;
-        let ex_flow_ref = spec.litres * 1e-3 * 1.1 * spec.redline / 120.0 * 0.42;
+        // A two-stroke fires twice as often, but weaker.
+        let per_cycle = if spec.kind == Kind::TwoStroke { 2.0 } else { 1.0 };
+        let shown = spec.litres * if rotary { 2.0 } else { 1.0 };
+        let ex_flow_ref = shown * 1e-3 * per_cycle * 1.1 * spec.redline / 120.0 * 0.42;
         let g_top = spec.redline * 2.0 * PI / 60.0 / (spec.vmax / 3.6);
         // Set once: they are powers of powers, and needed several times in every step.
         let ratios = (0..=spec.gears).map(|g| gear_ratio(&spec, g_top, g)).collect();
@@ -322,10 +325,11 @@ impl Engine {
             in_bright: lp_coef(3500.0, SR),
             heat: 0.4,
             torque_lp: 0.0,
-            peak_torque: 95.0 * spec.litres * (1.0 + 0.8 * spec.boost_bar),
+            peak_torque: 95.0 * shown * (if spec.flap { 2.0 } else { 1.0 }) * (1.0 + 0.8 * spec.boost_bar),
             drag_k: 0.0,
             ignition: false,
             spark: false,
+            first_fuel: false,
             k_open: lp_coef(25.0, SR),
             k_close: lp_coef(if quick_gearbox { 18.0 } else { 11.0 }, SR),
             plate: 1.0,
@@ -393,6 +397,14 @@ impl Engine {
                 Biquad::bandpass(b2, 3.0, SR),
             ],
             drive: ReductionDrive::default(),
+            kick: spec.reduction_start && spec.kind == Kind::TwoStroke,
+            boot: KickStart::default(),
+            puffing: 1.0,
+            injector: PumpInjector::new(seeded(0x94ac_3721)),
+            blower: Blower::new(),
+            flap: Flap::new(),
+            ringing: 0.0,
+            ring_lp: [OnePole::new(1000.0, SR), OnePole::new(1000.0, SR)],
             cranked: 0.0,
             breath: 0.0,
             dull_lp: if spec.starter_dull > 0.0 {
@@ -421,8 +433,15 @@ impl Engine {
     }
 
     pub(super) fn volume(&self, deg: f64) -> f64 {
-        Geometry { vc: self.vc, crank_r: self.crank_r, rod_l: self.rod_l, piston_a: self.piston_a }
-            .volume(deg)
+        Geometry {
+            rotary: self.is(Kind::Rotary),
+            vd: self.vd,
+            vc: self.vc,
+            crank_r: self.crank_r,
+            rod_l: self.rod_l,
+            piston_a: self.piston_a,
+        }
+        .volume(deg)
     }
 
     /// Moves a pedal or the clutch towards where it should be.
@@ -431,8 +450,10 @@ impl Engine {
     }
 }
 
-/// Crank, rod and piston.
+/// Crank, rod and piston, or the chamber of a rotor.
 struct Geometry {
+    rotary: bool,
+    vd: f64,
     vc: f64,
     crank_r: f64,
     rod_l: f64,
@@ -442,8 +463,11 @@ struct Geometry {
 impl Geometry {
     /// Cylinder volume, 0 degrees = top dead centre.
     fn volume(&self, deg: f64) -> f64 {
-        let Self { vc, crank_r, rod_l, piston_a } = *self;
+        let Self { rotary, vd, vc, crank_r, rod_l, piston_a } = *self;
         let a = deg * PI / 180.0;
+        if rotary {
+            return vc + vd * 0.5 * (1.0 - a.cos());
+        }
         let s = crank_r * a.sin();
         vc + piston_a * (crank_r + rod_l - crank_r * a.cos() - (rod_l * rod_l - s * s).sqrt())
     }

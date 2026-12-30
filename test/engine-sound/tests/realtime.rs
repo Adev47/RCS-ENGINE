@@ -1,6 +1,6 @@
 //! The audio thread must never wait for the allocator. This program counts every allocation of its thread.
 
-use engine_sound::{AutoDriver, Direction, Engine, Mic, Studio, presets};
+use engine_sound::{AutoDriver, Direction, Engine, EngineSpec, Mic, Studio, presets};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -46,40 +46,47 @@ fn the_counter_counts() {
 
 #[test]
 fn nothing_allocates_on_the_audio_thread() {
-    for spec in presets::all() {
-        let name = spec.name.clone();
-        let mut e = Engine::new(spec, 1).unwrap();
-        let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
-        let mut buf = [0.0_f32; 512];
-        let calls = allocations(|| {
-            // Cold start, driving through the gears with the driver.
-            e.start();
-            for _ in 0..2000 {
-                driver.drive(&mut e, 256.0 / 48_000.0);
-                studio.render(&mut e, &mut buf);
-            }
-            // A game holding it, with every other control.
-            for mic in [Mic::Outside, Mic::EngineBay, Mic::Cabin] {
-                studio.set_mic(mic);
-                for i in 0..100 {
-                    e.hold(1000.0 + 50.0 * f64::from(i), 0.7, i % 10 == 0, true, 1.0 / 60.0);
-                    studio.render(&mut e, &mut buf);
-                }
-            }
-            e.release();
-            e.set_automatic(true);
-            e.click(9.0);
-            let _ = e.set_firing(0, false);
-            let _ = e.set_firing(1000, false);
-            e.user_shift(Direction::Up);
-            e.cold_start();
-            for _ in 0..400 {
-                studio.render(&mut e, &mut buf);
-            }
-            e.toggle_ignition();
+    // The counter belongs to a thread, so every engine can have its own.
+    std::thread::scope(|s| {
+        for spec in presets::all() {
+            s.spawn(|| drive_every_way(spec));
+        }
+    });
+}
+
+fn drive_every_way(spec: EngineSpec) {
+    let name = spec.name.clone();
+    let mut e = Engine::new(spec, 1).unwrap();
+    let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
+    let mut buf = [0.0_f32; 512];
+    let calls = allocations(|| {
+        // Cold start, driving through the gears with the driver.
+        e.start();
+        for _ in 0..2000 {
+            driver.drive(&mut e, 256.0 / 48_000.0);
             studio.render(&mut e, &mut buf);
-            std::hint::black_box(e.telemetry());
-        });
-        assert_eq!(calls, 0, "{name}");
-    }
+        }
+        // A game holding it, with every other control.
+        for mic in [Mic::Outside, Mic::EngineBay, Mic::Cabin] {
+            studio.set_mic(mic);
+            for i in 0..100 {
+                e.hold(1000.0 + 50.0 * f64::from(i), 0.7, i % 10 == 0, true, 1.0 / 60.0);
+                studio.render(&mut e, &mut buf);
+            }
+        }
+        e.release();
+        e.set_automatic(true);
+        e.click(9.0);
+        let _ = e.set_firing(0, false);
+        let _ = e.set_firing(1000, false);
+        e.user_shift(Direction::Up);
+        e.cold_start();
+        for _ in 0..400 {
+            studio.render(&mut e, &mut buf);
+        }
+        e.toggle_ignition();
+        studio.render(&mut e, &mut buf);
+        std::hint::black_box(e.telemetry());
+    });
+    assert_eq!(calls, 0, "{name}");
 }

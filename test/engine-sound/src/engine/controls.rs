@@ -57,25 +57,45 @@ impl Engine {
         let r = self.rpm();
         let red = self.spec.redline;
         let idle = self.spec.idle;
+        let diesel = self.spec.diesel;
         self.thr_lp +=
             (if self.want > self.thr_lp { self.k_open } else { self.k_close }) * (self.want - self.thr_lp);
 
-        // Idle governor: bleeds in just enough air to keep the engine turning.
+        // Idle governor: bleeds in just enough air (diesel: fuel) to keep the engine turning.
         let err = clamp((idle * self.goal - r) / idle, -1.0, 1.0);
         self.rate_lp += ((r - self.last_rpm) / (DT * idle) - self.rate_lp) * DT * 12.0; // idle speeds gained per second
         self.last_rpm = r;
         if self.ignition
             && !self.hold_rpm
             && r < idle * 2.2
-            && self.thr_lp < 0.03
+            && (self.thr_lp < 0.03 || (diesel && r < idle))
             && self.catch_t <= 0.0
             && !(self.gear > 0 && self.locked)
+            && !(diesel && self.idle_trim + 0.30 * err <= 0.0)
+        // no fuel left to take away
         {
+            let (rate, most) = if diesel { (0.35, 0.45) } else { (0.014, 0.08) };
             let pace = if self.start_t >= 0.0 { 3.0 } else { 1.0 };
-            self.idle_trim = clamp(self.idle_trim + clamp(err, -0.3, 0.4) * DT * pace * 0.014, 0.0005, 0.08);
+            self.idle_trim = clamp(self.idle_trim + clamp(err, -0.3, 0.4) * DT * pace * rate, 0.0005, most);
         }
-        self.thr = clamp(self.thr_lp, 0.0, 1.0);
-        self.idle_air = clamp(self.idle_trim + 0.012 * err - 0.002 * self.rate_lp, 0.0, 0.12);
+        if self.starter > 0.0 {
+            self.first_fuel = diesel && !self.plain;
+        }
+        if self.first_fuel && r > idle * 0.97 {
+            self.first_fuel = false;
+            self.idle_trim = max(self.idle_trim, 0.16);
+        }
+        if diesel {
+            self.thr = clamp(max(self.thr_lp, clamp(self.idle_trim + 0.30 * err, 0.0, 0.5)), 0.0, 1.0);
+            self.idle_air = 0.0;
+        } else {
+            self.thr = clamp(self.thr_lp, 0.0, 1.0);
+            self.idle_air = clamp(self.idle_trim + 0.012 * err - 0.002 * self.rate_lp, 0.0, 0.12);
+        }
+        if self.first_fuel {
+            // full fuel first, eased down on the way to idle
+            self.thr = max(self.thr, clamp(1.3 - 1.17 * r / idle, 0.16, 0.7));
+        }
         self.idle_spark = if (r < idle * 1.5 || self.settling) && self.thr < 0.05 {
             clamp(1.0 + 2.5 * err, if self.start_t >= 0.0 { 0.15 } else { 0.45 }, 1.25)
         } else {
@@ -111,6 +131,7 @@ impl Engine {
         self.overrun = !self.settling
             && self.want < 0.02
             && self.thr_lp < 0.08
+            && !diesel
             && r > idle * if self.overrun { 1.5 } else { 2.0 };
         let cut = if self.overrun {
             7.0
@@ -124,7 +145,7 @@ impl Engine {
             if !self.plain && (self.overrun || self.fuel_cut > 0.0) { self.coasting + DT } else { 0.0 };
         if self.catch_t > 0.0 {
             // still cranking, not caught yet
-            if self.spec.reduction_start {
+            if self.spec.reduction_start && !self.kick {
                 let need = if self.spec.cold_turns > 0.0 {
                     self.spec.cold_turns
                 } else {
@@ -155,6 +176,7 @@ impl Engine {
             }
         }
 
+        self.forced_induction();
         let load = clamp(self.ex_flow / self.ex_flow_ref, 0.0, 1.0);
         self.heat += (load - self.heat) * DT * 1.2;
     }

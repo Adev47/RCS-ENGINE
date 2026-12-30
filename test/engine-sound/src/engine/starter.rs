@@ -61,6 +61,7 @@ pub(super) struct ReductionDrive {
     active: bool,
     pub(super) bike: bool,
     sprag: bool,
+    diesel: bool,
     rod: Biquad,
     air_lp: Biquad,
     block: Biquad,
@@ -112,6 +113,7 @@ impl Default for ReductionDrive {
             active: false,
             bike: false,
             sprag: false,
+            diesel: false,
             rod: Biquad::default(),
             air_lp: Biquad::default(),
             block: Biquad::default(),
@@ -191,6 +193,7 @@ impl ReductionDrive {
             mount: Biquad::bandpass(480.0 * pitch, 5.0, SR),
             head: Biquad::bandpass(1500.0 * pitch, 2.0, SR),
             sprag,
+            diesel: s.diesel,
             block: Biquad::bandpass(550.0 * pitch, 9.0, SR),
             bell: Biquad::bandpass(1110.0 * pitch, if sprag { 5.0 } else { 8.0 }, SR),
             cover: Biquad::bandpass((if sprag { 2100.0 } else { 2600.0 }) * pitch, 3.0, SR),
@@ -276,9 +279,11 @@ impl ReductionDrive {
         let Self { compact, heavy, clatter, worn, w, .. } = *self;
         let tooth = self.fly.run(omega * self.ring / (2.0 * PI), rng, worn);
         let gear = gear_level * self.reduction.run(w * ARMATURE / (2.0 * PI), rng, worn);
+        // Keeps grinding between compressions.
+        let least = if self.diesel { 0.25 * min(1.0, w / 400.0) } else { 0.0 };
         let strain = self.load / (100.0 * self.size);
         let pace = if self.force < strain { 1100.0 } else { 125.0 - 80.0 * heavy };
-        self.force += (max(strain, 0.0) - self.force) * DT * pace;
+        self.force += (max(strain, least) - self.force) * DT * pace;
         let force = self.force;
         let rolling = w / 1200.0;
         // The slack closes with a knock, not a click.

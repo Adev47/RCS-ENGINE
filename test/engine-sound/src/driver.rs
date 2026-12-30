@@ -1,7 +1,28 @@
 //! Works the pedals by itself, for demos and for WAV rendering.
 
 use crate::engine::{Direction, Engine};
-use crate::math::min;
+use crate::math::smooth01;
+
+/// What the loose flap plays: gas, seconds.
+const FLAP_ACT: [(f64, f64); 17] = [
+    (0.0, 1.6),
+    (0.7, 0.25),
+    (0.0, 1.1),
+    (1.0, 1.3),
+    (0.0, 1.4),
+    (0.45, 0.6),
+    (0.0, 0.35),
+    (0.5, 0.12),
+    (0.0, 0.16),
+    (0.5, 0.12),
+    (0.0, 0.16),
+    (0.6, 0.2),
+    (0.0, 1.6),
+    (1.0, 3.6),
+    (0.0, 1.0),
+    (0.4, 0.9),
+    (0.0, 1.5),
+];
 
 /// Starts, blips, launches, goes through the gears and brakes, again and again.
 #[derive(Clone, Debug, Default)]
@@ -25,21 +46,56 @@ impl AutoDriver {
     }
 
     fn next(&mut self) {
-        self.phase += 1;
+        self.phase = self.phase.wrapping_add(1);
         self.tp = 0.0;
+    }
+
+    /// The gas of an aircraft testing its engine.
+    fn run_up(&mut self) -> f64 {
+        let tp = self.tp;
+        let (gas, seconds) = match self.phase {
+            0 => (0.0, 5.0),
+            1 => (0.40 * smooth01(tp / 3.0), 5.0),
+            2 => (0.40 * (1.0 - tp), 3.0),
+            3 => (smooth01(tp / 4.0), 10.0),
+            4 => (0.55, 4.0),
+            _ => (0.0, 5.0),
+        };
+        if tp > seconds {
+            self.next();
+            if self.phase > 5 {
+                self.phase = 0;
+            }
+        }
+        gas
     }
 
     /// Sets the pedals and gears for the next `dt` seconds. Call it before each render. Real-time safe.
     pub fn drive(&mut self, e: &mut Engine, dt: f64) {
         let tm = e.telemetry();
-        let (redline, gears) = (e.spec().redline, e.spec().gears);
+        let (redline, gears, diesel) = (e.spec().redline, e.spec().gears, e.spec().diesel);
         self.tp += dt;
         let (mut gas, mut brake) = (0.0, 0.0);
         e.set_clutch(0.0);
         e.set_automatic(false);
         e.set_stall(false);
+        if e.spec().propeller {
+            let gas = self.run_up();
+            e.set_throttle(gas);
+            e.set_brake(0.0);
+            return;
+        }
+        if e.spec().flap {
+            let act = |phase: u32| FLAP_ACT.get(phase as usize % FLAP_ACT.len()).copied().unwrap_or_default();
+            if self.tp > act(self.phase).1 {
+                self.next();
+            }
+            e.set_throttle(act(self.phase).0);
+            e.set_brake(0.0);
+            return;
+        }
         let can_shift = !tm.shifting && self.tp > 0.35;
-        let last = min(4.0, f64::from(gears)) as u32;
+        let last = gears.min(if diesel { 6 } else { 4 });
         match self.phase {
             // start and settle
             0 => {

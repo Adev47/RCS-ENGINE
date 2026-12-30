@@ -1,22 +1,30 @@
 //! The engine simulation: one [`Engine::step`] is 1/96,000 of a second.
 
 mod airflow;
+mod blower;
 mod build;
 mod combustion;
 mod controls;
 mod crank;
+mod diesel;
 mod exhaust;
+mod flap;
 mod gearbox;
 mod intake;
 mod mechanical;
 mod starter;
+mod two_stroke;
 
 use crate::dsp::{Biquad, Delay, OnePole, Rng};
 use crate::math::{DT, PATM, PI, clamp, max, smooth01};
 use crate::pipe::Pipe;
 use crate::spec::{CylSpec, EngineSpec, Kind, SpecError};
 use airflow::Airflow;
+use blower::Blower;
+use diesel::PumpInjector;
+use flap::Flap;
 use starter::ReductionDrive;
+use two_stroke::{KICK, KickStart};
 
 pub use build::Calibration;
 pub use gearbox::{Direction, ShiftOutcome};
@@ -116,12 +124,17 @@ struct Cylinder {
     xb: f64,
     burn_start: f64,
     burn_dur: f64,
+    /// Diesel: share that burns at once, and over how many degrees.
+    premixed: f64,
+    flash: f64,
     burning: bool,
     fires: bool,
     /// Last exhaust flow.
     ux: f64,
     /// Each cylinder is a little different.
     trim: f64,
+    /// Crankcase pressure of a two-stroke.
+    pcc: f64,
     last_ph: f64,
     runner: Pipe,
 }
@@ -296,6 +309,8 @@ pub struct Engine {
     drag_k: f64,
     ignition: bool,
     spark: bool,
+    /// A cold diesel gets a rich shot of fuel until it first reaches idle.
+    first_fuel: bool,
     k_open: f64,
     k_close: f64,
     /// Eases the throttle open after a restart, 0 while switched off.
@@ -369,6 +384,16 @@ pub struct Engine {
     clunk: f64,
     res: [Biquad; 3],
     drive: ReductionDrive,
+    /// No starter motor, a boot on a lever.
+    kick: bool,
+    boot: KickStart,
+    /// Kick start: near silent until it fires.
+    puffing: f64,
+    injector: PumpInjector,
+    blower: Blower,
+    flap: Flap,
+    ringing: f64,
+    ring_lp: [OnePole; 2],
     /// The starter's sound in this step.
     cranked: f64,
     /// Huffing through the pipes before it fires.
@@ -485,6 +510,10 @@ impl Engine {
             }
             self.drive.engage(&self.spec, self.cold);
             self.catch_t = 1.0;
+            if self.kick {
+                self.boot.engage(&self.spec);
+                self.catch_t = (if self.cold > 0.5 { KICK } else { 0.0 }) + 0.13; // cold: the second kick does it
+            }
             return;
         }
         self.catch_t = 0.35 + 0.30 * self.grit.uni();
@@ -590,7 +619,7 @@ impl Engine {
     }
 
     fn cranking(&self) -> bool {
-        self.starter > 0.0
+        self.starter > 0.0 && (!self.kick || self.kick_t % KICK < 0.40)
     }
 
     fn shape_hiss(&self) -> bool {
@@ -632,12 +661,25 @@ impl Engine {
         // Taken out so that the cylinders can use the rest of the engine. This moves a pointer, nothing more.
         let mut cyls = std::mem::take(&mut self.cyls);
         for c in &mut cyls {
-            self.step_four_stroke(c, d_theta, &mut sums);
+            if self.is(Kind::TwoStroke) {
+                self.step_two_stroke(c, d_theta, &mut sums);
+            } else {
+                self.step_four_stroke(c, d_theta, &mut sums);
+            }
         }
         self.cyls = cyls;
 
+        if self.spec.pump_injector {
+            let silent = (self.starter > 0.0 && self.start_t <= 0.0) || self.catch_t > 0.0;
+            let i = &mut self.injector;
+            i.running += ((if silent { 0.0 } else { 1.0 }) - i.running) * DT * 60.0;
+        }
         let mut out = Signals { intake: self.step_intake(sums.runner_flow), ..Signals::default() };
         (out.ex_l, out.ex_r) = self.step_exhaust();
+        if self.spec.flap {
+            out.ex_l = self.flap_sound();
+            out.ex_r = out.ex_l;
+        }
         self.step_crank(sums.torque);
         out.mech = self.step_mechanical(sums.knock);
         self.road = self.road_sound();
@@ -650,14 +692,26 @@ impl Engine {
                 0..=4 => 0.60,
                 _ => 0.90,
             };
-            let flow = 1.0 - cut * (1.0 - self.spec.start_open) * pickup;
-            out.ex_l *= flow;
-            out.ex_r *= flow;
-            out.intake *= flow;
+            let mut flow = 1.0 - cut * (1.0 - self.spec.start_open) * pickup;
+            let mut shake = 0.0;
+            if self.kick {
+                let dry = if self.boot.fired { 1.0 } else { 0.008 }; // no fire yet, only air
+                self.puffing += (dry - self.puffing) * DT * if dry < self.puffing { 1000.0 } else { 150.0 };
+            } else {
+                shake = self.spec.case_level * self.drive.case_sound(sums.torque, pickup, &mut self.grit);
+            }
+            for x in [&mut out.ex_l, &mut out.ex_r, &mut out.intake] {
+                *x *= flow;
+                if self.kick {
+                    *x *= self.puffing;
+                }
+            }
+            if self.kick {
+                flow *= self.puffing;
+            }
             let [l, r, _] = &mut self.hiss_delta;
             *l *= flow;
             *r *= flow;
-            let shake = self.spec.case_level * self.drive.case_sound(sums.torque, pickup, &mut self.grit);
             out.mech += shake;
             self.cranked += shake;
         } else {
@@ -678,7 +732,12 @@ impl Engine {
         let ex_gain = self.hush * self.g_ex * self.spec.ex_level;
         out.ex_l *= ex_gain;
         out.ex_r *= ex_gain;
-        out.intake = out.intake * self.g_in * self.spec.in_level;
+        out.intake = out.intake * self.g_in * self.spec.in_level + self.blower_sound();
+        if self.spec.propeller {
+            let p = self.prop_sound();
+            out.ex_l += p;
+            out.ex_r += p;
+        }
 
         // Switched off and stopped: leftover pressure waves and the wind of a rolling car fade out.
         let alive = if self.ignition || self.omega > 1.0 { 10.0 } else { -1.0 };
@@ -720,6 +779,11 @@ impl Engine {
         if !self.cranking() {
             self.drive.stop();
         }
+        if self.kick {
+            for c in &mut self.cyls {
+                c.p += (PATM - c.p) * DT * 6.0; // leaks past the rings
+            }
+        }
         self.step_crank(0.0);
         // These fade towards 0 without ever reaching it.
         for x in [
@@ -731,6 +795,8 @@ impl Engine {
             &mut self.show_t,
             &mut self.accel,
             &mut self.heat,
+            &mut self.blower.turbo,
+            &mut self.blower.last_thr,
         ] {
             if x.abs() < 1e-30 {
                 *x = 0.0;
