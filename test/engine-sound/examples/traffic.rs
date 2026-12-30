@@ -1,4 +1,4 @@
-//! Many cars at once: `cargo run --release -p engine-sound --example traffic -- [cars] [threads]`
+//! Many cars at once: `cargo run --release -p engine-sound --example traffic -- [cars] [threads] [light]`
 //!
 //! The cars take turns through the presets, each at its own speed. Every thread keeps its own cars, as an audio
 //! engine would. What counts is the slowest buffer: when it takes longer than it lasts, the sound breaks up.
@@ -6,7 +6,7 @@
 //! The same scene runs several times and every buffer keeps its best time, which hides most of what other programs
 //! do. Leave room for them in a game.
 
-use engine_sound::{Calibration, Engine, EngineSpec, OUTPUT_RATE, Studio, presets};
+use engine_sound::{Calibration, Detail, Engine, EngineSpec, OUTPUT_RATE, Studio, presets};
 use std::sync::Barrier;
 use std::time::Instant;
 
@@ -15,11 +15,12 @@ const BUFFERS: usize = 200;
 const REPEATS: usize = 6;
 
 /// Runs every `threads`-th car. Returns how long each buffer took, as a share of how long it lasts.
-fn worker(cars: Vec<(usize, &(EngineSpec, Calibration))>, start: &Barrier) -> Vec<f64> {
+fn worker(cars: Vec<(usize, &(EngineSpec, Calibration))>, detail: Detail, start: &Barrier) -> Vec<f64> {
     let parked: Vec<(Engine, Studio)> = cars
         .into_iter()
         .map(|(i, (spec, levels))| {
-            let mut e = Engine::with_calibration(spec.clone(), i as u32, levels).expect("presets are valid");
+            let mut e =
+                Engine::with_detail(spec.clone(), i as u32, levels, detail).expect("presets are valid");
             e.warm_start();
             (e, Studio::new())
         })
@@ -50,7 +51,10 @@ fn worker(cars: Vec<(usize, &(EngineSpec, Calibration))>, start: &Barrier) -> Ve
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1).map(|x| x.parse::<usize>().expect("a number"));
+    let light = std::env::args().next_back().is_some_and(|x| x == "light");
+    let detail = if light { Detail::Light } else { Detail::Full };
+    let mut args =
+        std::env::args().skip(1).filter(|x| x != "light").map(|x| x.parse::<usize>().expect("a number"));
     let runs = match (args.next(), args.next()) {
         (Some(cars), threads) => vec![(cars, threads.unwrap_or(1).max(1))],
         _ => vec![(1, 1), (4, 1), (8, 1), (12, 1), (16, 4), (32, 4)],
@@ -70,7 +74,7 @@ fn main() {
                 .map(|t| {
                     let mine =
                         models.iter().cycle().enumerate().take(cars).skip(t).step_by(threads).collect();
-                    s.spawn(|| worker(mine, &start))
+                    s.spawn(|| worker(mine, detail, &start))
                 })
                 .collect();
             let loads = jobs.into_iter().map(|j| j.join().expect("a worker failed"));

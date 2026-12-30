@@ -1,6 +1,6 @@
 //! The audio thread must never wait for the allocator. This program counts every allocation of its thread.
 
-use engine_sound::{AutoDriver, Direction, Engine, EngineSpec, Mic, Studio, presets};
+use engine_sound::{AutoDriver, Calibration, Detail, Direction, Engine, Mic, Studio, presets};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -49,14 +49,18 @@ fn nothing_allocates_on_the_audio_thread() {
     // The counter belongs to a thread, so every engine can have its own.
     std::thread::scope(|s| {
         for spec in presets::all() {
-            s.spawn(|| drive_every_way(spec));
+            s.spawn(move || {
+                let levels = Calibration::measure(&spec).unwrap();
+                for detail in [Detail::Full, Detail::Light] {
+                    drive_every_way(Engine::with_detail(spec.clone(), 1, &levels, detail).unwrap());
+                }
+            });
         }
     });
 }
 
-fn drive_every_way(spec: EngineSpec) {
-    let name = spec.name.clone();
-    let mut e = Engine::new(spec, 1).unwrap();
+fn drive_every_way(mut e: Engine) {
+    let name = e.spec().name.clone();
     let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
     let mut buf = [0.0_f32; 512];
     let calls = allocations(|| {

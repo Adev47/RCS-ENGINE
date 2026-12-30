@@ -236,18 +236,24 @@ impl Studio {
         e.in_cabin = mic == Mic::Cabin;
         let (frames, _) = out.as_chunks_mut::<2>();
         let count = frames.len() as f64;
+        let decimate = e.clock.steps > 1;
         for (n, frame) in frames.iter_mut().enumerate() {
-            for _ in 0..2 {
+            let mut now = [0.0; SIGNALS];
+            for _ in 0..e.clock.steps {
                 let x = e.step();
                 let [hl, hr, hi] = e.hiss_delta;
-                self.decimator.push([x.ex_l, x.ex_r, x.intake, x.mech, e.road, e.wind, hl, hr, hi]);
+                now = [x.ex_l, x.ex_r, x.intake, x.mech, e.road, e.wind, hl, hr, hi];
+                if decimate {
+                    self.decimator.push(now);
+                }
             }
             self.quiet = if e.asleep() { self.quiet.saturating_add(1) } else { 0 };
             if self.quiet > TAIL {
                 *frame = [0.0; 2];
                 continue;
             }
-            let [ex_l, ex_r, intake, mech, road, wind, hiss_l, hiss_r, hiss_in] = self.decimator.read();
+            let [ex_l, ex_r, intake, mech, road, wind, hiss_l, hiss_r, hiss_in] =
+                if decimate { self.decimator.read() } else { now };
 
             let Body { wall: [wall_l, wall_r], ex_lp: [lp_l, lp_r], in_lp } = &mut self.body;
             let (l, r, wet) = match mic {

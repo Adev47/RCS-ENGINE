@@ -1,7 +1,7 @@
 //! Intake manifold, throttle and air inlet.
 
 use super::{Cylinder, Engine, Sums};
-use crate::math::{DT, PATM, RGAS, clamp, max, min};
+use crate::math::{PATM, RGAS, clamp, max, min};
 use crate::pipe::{Volume, valve_flow};
 
 impl Engine {
@@ -29,24 +29,26 @@ impl Engine {
 
     /// Returns what the microphone at the inlet hears.
     pub(super) fn step_intake(&mut self, runner_flow: f64) -> f64 {
+        let clock = self.clock;
+        let dt = clock.dt;
         self.duct.arrive_cool();
         // The duct's engine end is at the throttle, its far end is the open inlet.
         let open = if self.spec.diesel { 1.0 } else { min(1.0, 0.0004 + self.idle_air + self.thr.powf(1.7)) };
         let plenum = Volume { p: self.p_plenum, t: 320.0, v: self.v_pl };
         let area = self.a_thr * open;
         let before = PATM + self.boost + 2.0 * self.duct.out_near();
-        let (md, ud) = valve_flow(plenum, before, 310.0, self.duct.z, area);
+        let (md, ud) = valve_flow(plenum, before, 310.0, self.duct.z, area, dt);
         let p_up = if md >= 0.0 { self.p_plenum } else { before };
         self.p_plenum +=
-            1.4 * DT / self.v_pl * (runner_flow * self.p_plenum - md / max(1e-3, p_up) * RGAS * 312.0 * p_up);
+            1.4 * dt / self.v_pl * (runner_flow * self.p_plenum - md / max(1e-3, p_up) * RGAS * 312.0 * p_up);
         if self.omega < 5.0 {
-            self.p_plenum += (PATM - self.p_plenum) * DT * 3.0;
+            self.p_plenum += (PATM - self.p_plenum) * dt * 3.0;
         }
         self.p_plenum = clamp(self.p_plenum, 0.12 * PATM, 6.0 * PATM);
-        self.throttle_flow += 0.02 * (-md - self.throttle_flow);
+        self.throttle_flow += clock.share(0.02) * (-md - self.throttle_flow);
 
         self.in_noise.a = self.in_dull + (self.in_bright - self.in_dull) * self.rush;
-        let hiss = self.in_noise.lp(self.rng.bi())
+        let hiss = self.in_noise.lp(self.rng.hiss(clock))
             * ud.abs()
             * self.duct.z
             * 0.05
@@ -65,7 +67,7 @@ impl Engine {
         // Estimate the returning hiss with a second duct at the same plenum pressure.
         self.quiet_duct.arrive_cool();
         let before = PATM + self.boost + 2.0 * self.quiet_duct.out_near();
-        let (_, quiet_flow) = valve_flow(plenum, before, 310.0, self.duct.z, area);
+        let (_, quiet_flow) = valve_flow(plenum, before, 310.0, self.duct.z, area, dt);
         let reflected = -self.quiet_tip.lp(self.quiet_duct.out_far()) * 0.96;
         let clean = self.quiet_duct.out_far() + reflected;
         self.quiet_duct.send(self.quiet_duct.out_near() + self.duct.z * quiet_flow, reflected);

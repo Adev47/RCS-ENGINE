@@ -1,11 +1,12 @@
 //! Crankshaft, clutch, tyres and car.
 
 use super::Engine;
-use crate::math::{DT, PI, clamp, max, min, smooth01};
+use crate::math::{PI, clamp, max, min, smooth01};
 use crate::spec::{Blown, Kind};
 
 impl Engine {
     pub(super) fn step_crank(&mut self, gas_torque: f64) {
+        let dt = self.clock.dt;
         let n = self.omega * 60.0 / (2.0 * PI) / self.spec.redline;
         let vol = self.spec.litres * 1e-3 * if self.is(Kind::Rotary) { 2.0 } else { 1.0 };
         let fmep = (0.55 + 0.45 * n + 0.75 * n * n) * 1e5 * self.spec.friction;
@@ -20,16 +21,16 @@ impl Engine {
         let cranking = self.cranking();
         if self.spec.reduction_start {
             t += if self.kick {
-                self.boot.step(self.omega, self.cold, cranking)
+                self.boot.step(self.omega, self.cold, cranking, self.clock)
             } else {
-                self.drive.step(&self.spec, self.omega, self.cold, cranking)
+                self.drive.step(&self.spec, self.omega, self.cold, cranking, self.clock)
             };
         } else if cranking {
             let free = 33.75 - 10.5 * self.cold; // rad/s, slower when cold
             t += max(0.0, free - self.omega) * self.peak_torque * (0.09 - 0.022 * self.cold);
         }
-        self.torque_lp += (t - self.torque_lp) * DT * 14.0;
-        self.show_t += (t - self.show_t) * DT * 5.0;
+        self.torque_lp += (t - self.torque_lp) * dt * 14.0;
+        self.show_t += (t - self.show_t) * dt * 5.0;
 
         let load = if self.spec.propeller {
             let wr = self.spec.redline * 0.97 * 2.0 * PI / 60.0;
@@ -40,16 +41,17 @@ impl Engine {
             load
         };
         if !self.hold_rpm {
-            self.omega = max(0.0, self.omega + (t - load) / self.spec.inertia * DT);
+            self.omega = max(0.0, self.omega + (t - load) / self.spec.inertia * dt);
         } else if self.glide_t > 0.0 {
-            self.omega += (self.hold_omega - self.omega) * min(1.0, DT / self.glide_t);
-            self.glide_t -= DT;
+            self.omega += (self.hold_omega - self.omega) * min(1.0, dt / self.glide_t);
+            self.glide_t -= dt;
         }
     }
 
     /// The clutch is a friction plate in series with a springy driveline. It locks once both sides turn
     /// together, and slips when asked for more torque than it is clamped for.
     fn clutch_torque(&mut self) -> f64 {
+        let dt = self.clock.dt;
         if self.gear == 0 {
             self.twist = 0.0;
             self.shaft_t = 0.0;
@@ -98,7 +100,7 @@ impl Engine {
         let wn = 2.0 * PI * (3.6 + 0.9 * f64::from(self.gear));
         let k = self.spec.inertia * wn * wn;
         let c = 2.0 * 0.24 * self.spec.inertia * wn;
-        self.twist += d * DT;
+        self.twist += d * dt;
         let mut ts = k * self.twist + c * d;
         if ts.abs() > cap {
             ts = if ts > 0.0 { cap } else { -cap };
@@ -110,14 +112,15 @@ impl Engine {
 
     /// Driven wheels and car are separate, joined by tyre grip, so the wheels can spin or lock.
     fn step_car(&mut self, drive: f64) {
+        let dt = self.clock.dt;
         let m = self.spec.mass;
         let mw = m * 0.05;
         self.slip = (self.wheel - self.vel) / max(1.5, max(self.wheel, self.vel));
         self.tyre_f = m * 9.81 * self.spec.grip * (1.5 * (8.5 * self.slip).atan()).sin();
         let stop = self.brake * min(9.0, self.spec.grip * 10.5) * m;
         let before = self.vel;
-        self.wheel += DT / mw * (drive - self.tyre_f - 0.35 * stop * clamp(self.wheel * 8.0, 0.0, 1.0));
-        self.vel += DT / m
+        self.wheel += dt / mw * (drive - self.tyre_f - 0.35 * stop * clamp(self.wheel * 8.0, 0.0, 1.0));
+        self.vel += dt / m
             * (self.tyre_f
                 - 0.65 * stop * clamp(self.vel * 8.0, 0.0, 1.0)
                 - 0.12 * m * clamp(self.vel * 4.0, 0.0, 1.0)
@@ -128,6 +131,6 @@ impl Engine {
         if self.vel < 0.0 {
             self.vel = 0.0;
         }
-        self.accel += ((self.vel - before) / DT - self.accel) * DT * 12.0; // smoothed for the g-meter
+        self.accel += ((self.vel - before) / dt - self.accel) * dt * 12.0; // smoothed for the g-meter
     }
 }

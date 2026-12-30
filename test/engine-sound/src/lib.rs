@@ -40,6 +40,7 @@
     clippy::todo
 )]
 
+mod detail;
 pub mod driver;
 pub mod dsp;
 mod engine;
@@ -49,6 +50,7 @@ pub mod presets;
 pub mod spec;
 mod studio;
 
+pub use detail::Detail;
 pub use driver::AutoDriver;
 pub use engine::{Calibration, Direction, Engine, ShiftOutcome, Telemetry, UnknownCylinder};
 pub use spec::{EngineSpec, SpecError};

@@ -1,8 +1,9 @@
 //! Compression ignition: when the fuel lights, the knock, and camshaft-driven injectors.
 
 use super::{Cylinder, Engine};
+use crate::detail::Clock;
 use crate::dsp::{Biquad, Rng};
-use crate::math::{DT, GAM, SR, clamp, max, min};
+use crate::math::{GAM, clamp, max, min};
 
 /// Injectors that the camshaft drives, so they knock.
 #[derive(Clone, Debug)]
@@ -18,14 +19,14 @@ pub(super) struct PumpInjector {
 }
 
 impl PumpInjector {
-    pub(super) fn new(noise: Rng) -> Self {
+    pub(super) fn new(noise: Rng, clock: Clock) -> Self {
         Self {
             running: 0.0,
             cam: 0.0,
             seat: 0.0,
             noise,
-            head: Biquad::bandpass(690.0, 1.1, SR),
-            needle: Biquad::bandpass(2150.0, 1.4, SR),
+            head: Biquad::bandpass(690.0, 1.1, clock.sr),
+            needle: Biquad::bandpass(2150.0, 1.4, clock.sr),
         }
     }
 }
@@ -82,16 +83,18 @@ impl Engine {
     }
 
     pub(super) fn injector_sound(&mut self, mech: f64) -> f64 {
+        let clock = self.clock;
+        let dt = clock.dt;
         let speed = self.rpm() / self.spec.redline;
         // Shorter strikes at high revs, or they run together into a hiss.
         let gap = 30.0 / max(self.rpm(), 300.0); // seconds between strikes
         let brief = min(1.0, 0.28 * gap / 0.007);
         let turbo = self.blower.turbo;
         let i = &mut self.injector;
-        i.cam -= i.cam * DT / (0.007 * brief);
-        i.seat -= i.seat * DT / (0.0016 * brief.sqrt());
-        let rattle = i.head.run(i.noise.bi() * i.cam);
-        let tap = i.needle.run(i.noise.bi() * i.seat);
+        i.cam -= i.cam * dt / (0.007 * brief);
+        i.seat -= i.seat * dt / (0.0016 * brief.sqrt());
+        let rattle = i.head.run(i.noise.hiss(clock) * i.cam);
+        let tap = i.needle.run(i.noise.hiss(clock) * i.seat);
         // It clatters hardest as it catches.
         let fired = if self.start_t >= 0.0 { 1.0 + 7.0 * (-self.start_t / 0.35).exp() } else { 1.0 };
         mech * (1.0 - i.running * (0.48 + 0.33 * turbo))
@@ -101,6 +104,8 @@ impl Engine {
     /// A diesel knocks almost as hard at idle as under load, and the whole block rings with it.
     /// Returns the knocks, the ringing and how much louder everything is at low revs.
     pub(super) fn diesel_knock(&mut self, k: f64) -> (f64, f64, f64) {
+        let clock = self.clock;
+        let dt = clock.dt;
         let idle = self.spec.idle;
         let top = 0.7 * self.spec.redline;
         let low = 1.0
@@ -108,9 +113,9 @@ impl Engine {
                 * (1.0 - self.ease * (0.2 + 0.8 * self.thr_lp));
         // 1 at idle, 0 at high revs
         let f = if self.in_cabin { 0.0 } else { clamp((low - 1.0) / (top / idle - 1.0), 0.0, 1.0) };
-        self.ringing = max(self.ringing * (1.0 - DT / 0.014), k.abs());
+        self.ringing = max(self.ringing * (1.0 - dt / 0.014), k.abs());
         let [a, b] = &mut self.ring_lp;
-        let ring = b.lp(a.lp(self.rng.bi())) * self.ringing * 3.0 * f * (1.0 + 3.0 * f) * low;
+        let ring = b.lp(a.lp(self.rng.hiss(clock))) * self.ringing * 3.0 * f * (1.0 + 3.0 * f) * low;
         (k * (1.0 + 3.0 * f), ring, low)
     }
 }

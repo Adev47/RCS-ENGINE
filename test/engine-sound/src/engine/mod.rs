@@ -15,8 +15,9 @@ mod mechanical;
 mod starter;
 mod two_stroke;
 
+use crate::detail::Clock;
 use crate::dsp::{Biquad, Delay, LanePole, OnePole, Rng};
-use crate::math::{DT, Lanes, PATM, PI, clamp, max, smooth01};
+use crate::math::{Lanes, PATM, PI, clamp, max, smooth01};
 use crate::pipe::Pipe;
 use crate::spec::{CylSpec, EngineSpec, Kind, SpecError};
 use airflow::Airflow;
@@ -154,20 +155,17 @@ struct Header {
 }
 
 /// Follows how a flow pulses around its average.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Pulse {
     fast: OnePole,
     slow: OnePole,
 }
 
-impl Default for Pulse {
-    fn default() -> Self {
-        use crate::math::SR;
-        Self { fast: OnePole::new(1050.0, SR), slow: OnePole::new(27.0, SR) }
-    }
-}
-
 impl Pulse {
+    fn new(clock: Clock) -> Self {
+        Self { fast: OnePole::new(1050.0, clock.sr), slow: OnePole::new(27.0, clock.sr) }
+    }
+
     fn relative(&mut self, x: f64, floor: f64, peak: f64) -> f64 {
         let level = self.fast.lp(x);
         clamp(level / (self.slow.lp(level) + floor), 0.0, peak)
@@ -214,6 +212,7 @@ struct Bank {
 #[derive(Clone, Debug)]
 pub struct Engine {
     spec: EngineSpec,
+    pub(crate) clock: Clock,
 
     // ---- signals for the studio
     /// Microphone correction: exhaust left and right, intake.
@@ -514,10 +513,10 @@ impl Engine {
                 self.start_t = -1.0;
                 return;
             }
-            self.drive.engage(&self.spec, self.cold);
+            self.drive.engage(&self.spec, self.cold, self.clock);
             self.catch_t = 1.0;
             if self.kick {
-                self.boot.engage(&self.spec);
+                self.boot.engage(&self.spec, self.clock);
                 self.catch_t = (if self.cold > 0.5 { KICK } else { 0.0 }) + 0.13; // cold: the second kick does it
             }
             return;
@@ -634,6 +633,8 @@ impl Engine {
 
     /// One simulation step.
     pub(crate) fn step(&mut self) -> Signals {
+        let clock = self.clock;
+        let dt = clock.dt;
         self.pedals();
         self.gearbox();
         self.controls();
@@ -641,7 +642,7 @@ impl Engine {
             self.sleep();
             return Signals::default();
         }
-        let d_theta = self.omega * DT; // crank radians this step
+        let d_theta = self.omega * dt; // crank radians this step
         self.theta_deg += d_theta * (180.0 / PI);
         if self.theta_deg >= self.cycle {
             self.theta_deg -= self.cycle;
@@ -678,7 +679,7 @@ impl Engine {
         if self.spec.pump_injector {
             let silent = (self.starter > 0.0 && self.start_t <= 0.0) || self.catch_t > 0.0;
             let i = &mut self.injector;
-            i.running += ((if silent { 0.0 } else { 1.0 }) - i.running) * DT * 60.0;
+            i.running += ((if silent { 0.0 } else { 1.0 }) - i.running) * dt * 60.0;
         }
         let mut out = Signals { intake: self.step_intake(sums.runner_flow), ..Signals::default() };
         (out.ex_l, out.ex_r) = self.step_exhaust();
@@ -702,9 +703,10 @@ impl Engine {
             let mut shake = 0.0;
             if self.kick {
                 let dry = if self.boot.fired { 1.0 } else { 0.008 }; // no fire yet, only air
-                self.puffing += (dry - self.puffing) * DT * if dry < self.puffing { 1000.0 } else { 150.0 };
+                self.puffing += (dry - self.puffing) * dt * if dry < self.puffing { 1000.0 } else { 150.0 };
             } else {
-                shake = self.spec.case_level * self.drive.case_sound(sums.torque, pickup, &mut self.grit);
+                shake =
+                    self.spec.case_level * self.drive.case_sound(sums.torque, pickup, &mut self.grit, clock);
             }
             for x in [&mut out.ex_l, &mut out.ex_r, &mut out.intake] {
                 *x *= flow;
@@ -722,9 +724,9 @@ impl Engine {
             self.cranked += shake;
         } else {
             self.breath += if self.catch_t > 0.0 && self.cranking() {
-                (1.0 - self.breath) * DT * 5.0
+                (1.0 - self.breath) * dt * 5.0
             } else {
-                -self.breath * DT * 60.0
+                -self.breath * dt * 60.0
             };
         }
         self.road += (if self.in_cabin { 0.5 } else { 1.8 }) * self.cranked; // the starter reaches you past the car, too
@@ -734,7 +736,7 @@ impl Engine {
 
         // An engine coasting with the gas shut is quiet.
         let quiet = if self.overrun && !self.plain { 0.3 } else { 1.0 };
-        self.hush += (quiet - self.hush) * DT * if self.thr_lp > 0.05 { 30.0 } else { 2.0 };
+        self.hush += (quiet - self.hush) * dt * if self.thr_lp > 0.05 { 30.0 } else { 2.0 };
         let ex_gain = self.hush * self.g_ex * self.spec.ex_level;
         out.ex_l *= ex_gain;
         out.ex_r *= ex_gain;
@@ -747,7 +749,7 @@ impl Engine {
 
         // Switched off and stopped: leftover pressure waves and the wind of a rolling car fade out.
         let alive = if self.ignition || self.omega > 1.0 { 10.0 } else { -1.0 };
-        self.still = clamp(self.still + DT * alive, 0.0, 1.0);
+        self.still = clamp(self.still + dt * alive, 0.0, 1.0);
         let still = self.still;
         out.ex_l *= still;
         out.ex_r *= still;
@@ -773,6 +775,7 @@ impl Engine {
     /// One step without the gas and its noise. The original keeps simulating them in silence, and the ever
     /// smaller numbers make that cost more than a running engine. The car can still roll.
     fn sleep(&mut self) {
+        let dt = self.clock.dt;
         self.hiss_delta = [0.0; 3];
         self.hiss_blend = 0.0;
         self.road = 0.0;
@@ -787,7 +790,7 @@ impl Engine {
         }
         if self.kick {
             for c in &mut self.cyls {
-                c.p += (PATM - c.p) * DT * 6.0; // leaks past the rings
+                c.p += (PATM - c.p) * dt * 6.0; // leaks past the rings
             }
         }
         self.step_crank(0.0);
@@ -812,12 +815,13 @@ impl Engine {
 
     /// The first burns skip the muffler.
     fn start_bypass(&mut self, out: &mut Signals) {
+        let dt = self.clock.dt;
         let closing = self.spec.bypass_close > 0.0;
         if closing {
             self.growl = if self.start_t >= 0.0 && self.start_t < self.spec.bypass_hold {
                 1.0
             } else if self.growl > 0.002 {
-                self.growl * (1.0 - DT / self.spec.bypass_close)
+                self.growl * (1.0 - dt / self.spec.bypass_close)
             } else {
                 0.0
             };

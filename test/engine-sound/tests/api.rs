@@ -1,7 +1,10 @@
 //! How the library behaves at its edges.
 
+use engine_sound::dsp::OnePole;
 use engine_sound::spec::{Kind, PipeSpec};
-use engine_sound::{Calibration, Direction, Engine, EngineSpec, SpecError, Studio, UnknownCylinder, presets};
+use engine_sound::{
+    Calibration, Detail, Direction, Engine, EngineSpec, SpecError, Studio, UnknownCylinder, presets,
+};
 
 fn v8() -> EngineSpec {
     presets::muscle_v8()
@@ -94,16 +97,20 @@ fn presets_are_complete() {
 fn hostile_controls_do_no_harm() {
     std::thread::scope(|s| {
         for spec in presets::all() {
-            s.spawn(|| survive(spec));
+            s.spawn(move || {
+                let levels = Calibration::measure(&spec).unwrap();
+                for detail in [Detail::Full, Detail::Light] {
+                    survive(Engine::with_detail(spec.clone(), 0, &levels, detail).unwrap());
+                }
+            });
         }
     });
 }
 
-fn survive(spec: EngineSpec) {
-    let name = spec.name.clone();
+fn survive(mut e: Engine) {
+    let name = e.spec().name.clone();
     let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e300, f64::MIN_POSITIVE];
-    let half = spec.redline / 2.0;
-    let mut e = Engine::new(spec, 0).unwrap();
+    let half = e.spec().redline / 2.0;
     e.warm_start();
     for a in odd {
         for b in odd {
@@ -122,6 +129,44 @@ fn survive(spec: EngineSpec) {
     let after = render(&mut e, 100);
     assert!(is_sound(&after) && after.iter().any(|x| x.abs() > 0.02), "{name}");
     assert!((e.rpm() - half).abs() < 1e-6);
+}
+
+/// Held at the same speed, both details must be about as loud, in the bass as in the treble.
+#[test]
+fn light_engines_sound_alike() {
+    // Power below and above roughly 1 kHz, dB.
+    let loudness = |spec: &EngineSpec, levels: &Calibration, detail: Detail, at: f64| {
+        let mut e = Engine::with_detail(spec.clone(), 1, levels, detail).unwrap();
+        let mut studio = Studio::new();
+        studio.set_level_control(0.0);
+        e.warm_start();
+        e.hold(spec.redline * at, at, false, true, 0.0);
+        let mut sound = vec![0.0; 3 * 96_000];
+        studio.render(&mut e, &mut sound);
+        let mut split = OnePole::new(1000.0, 48_000.0);
+        let (mut low, mut high) = (0.0, 0.0);
+        for frame in sound[96_000..].as_chunks::<2>().0 {
+            let x = f64::from(frame[0]);
+            let bass = split.lp(x);
+            low += bass * bass;
+            high += (x - bass) * (x - bass);
+        }
+        [10.0 * low.log10(), 10.0 * high.log10()]
+    };
+    std::thread::scope(|s| {
+        for spec in presets::all() {
+            s.spawn(move || {
+                let levels = Calibration::measure(&spec).unwrap();
+                for at in [0.6, 0.9] {
+                    let full = loudness(&spec, &levels, Detail::Full, at);
+                    let light = loudness(&spec, &levels, Detail::Light, at);
+                    for (a, b) in full.iter().zip(light) {
+                        assert!((a - b).abs() < 2.0, "{} at {at}: {full:.1?} {light:.1?}", spec.name);
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[test]

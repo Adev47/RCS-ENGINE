@@ -1,7 +1,7 @@
 //! What the driver's hand and feet and the gearbox do during a shift.
 
 use super::Engine;
-use crate::math::{DT, PI, clamp, max, smooth01};
+use crate::math::{PI, clamp, max, smooth01};
 
 /// Which way to change gear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,10 +81,11 @@ impl Engine {
     }
 
     pub(super) fn pedals(&mut self) {
+        let dt = self.clock.dt;
         let foot = self.spec.pedal_time;
-        self.pedal = Self::travel(self.pedal, self.gas_target, foot, foot * 0.55);
-        self.brake = Self::travel(self.brake, self.brake_target, 0.25, 0.12);
-        self.clutch_pedal = Self::travel(self.clutch_pedal, self.clutch_target, 0.09, 0.11);
+        self.pedal = Self::travel(self.pedal, self.gas_target, foot, foot * 0.55, dt);
+        self.brake = Self::travel(self.brake, self.brake_target, 0.25, 0.12, dt);
+        self.clutch_pedal = Self::travel(self.clutch_pedal, self.clutch_target, 0.09, 0.11, dt);
     }
 
     fn begin_shift(&mut self, to: u32) {
@@ -119,7 +120,8 @@ impl Engine {
     }
 
     pub(super) fn gearbox(&mut self) {
-        self.alpha += ((self.omega - self.last_omega) / DT - self.alpha) * DT * 70.0; // crank acceleration
+        let dt = self.clock.dt;
+        self.alpha += ((self.omega - self.last_omega) / dt - self.alpha) * dt * 70.0; // crank acceleration
         self.last_omega = self.omega;
         self.want = self.pedal;
         self.cut_spark = false;
@@ -129,11 +131,11 @@ impl Engine {
         if self.launch_hold {
             self.launch_assist = 2.0;
         } else if self.launch_assist > 0.0 {
-            self.launch_assist -= DT;
+            self.launch_assist -= dt;
         }
 
         if self.shifting {
-            self.shift_t += DT;
+            self.shift_t += dt;
             let s = self.spec.shift_time;
             let idle_w = self.spec.idle * 2.0 * PI / 60.0;
             let red_w = self.spec.redline * 2.0 * PI / 60.0;
@@ -182,7 +184,7 @@ impl Engine {
                 }
                 let ahead = self.omega + self.alpha * 0.050; // where the revs are heading
                 if (self.omega - wt).abs() < 0.030 * red_w {
-                    self.matched_t += DT;
+                    self.matched_t += dt;
                 }
                 let ready = self.swapped && (self.matched_t > 0.012 || self.shift_t > s + 0.50);
                 bite_to = if ready { 1.0 } else { 0.0 };
@@ -200,12 +202,12 @@ impl Engine {
         } else if self.automatic {
             self.automatic_shifts();
         }
-        self.bite = Self::travel(self.bite, bite_to, close, open);
+        self.bite = Self::travel(self.bite, bite_to, close, open, dt);
 
         // Traction control: closes the throttle a little and drops the odd spark.
         if self.tc_on && self.gear > 0 && !self.launch_hold && self.pedal > 0.03 {
             let over = self.slip - 0.17; // aim for the peak of the tyre's grip
-            self.tc_held = clamp(self.tc_held + over * DT * if over > 0.0 { 9.0 } else { 14.0 }, 0.0, 0.8);
+            self.tc_held = clamp(self.tc_held + over * dt * if over > 0.0 { 9.0 } else { 14.0 }, 0.0, 0.8);
             self.tc_cut =
                 clamp(self.tc_held + 0.6 * over, 0.0, 0.9) * if self.tc_held > 0.0 { 1.0 } else { 0.0 };
         } else {
@@ -216,8 +218,9 @@ impl Engine {
     }
 
     fn automatic_shifts(&mut self) {
+        let dt = self.clock.dt;
         if self.auto_wait > 0.0 {
-            self.auto_wait -= DT;
+            self.auto_wait -= dt;
             self.flat_t = 0.0;
             return;
         }
@@ -237,7 +240,7 @@ impl Engine {
         let down = red * max(0.17 + 0.55 * self.pedal, braking);
         // Some cars run out of pull before they reach `up`.
         let flat = self.pedal > 0.02 && self.brake < 0.05 && r > red * 0.8 && self.accel < 0.1;
-        self.flat_t = if flat { self.flat_t + DT } else { 0.0 };
+        self.flat_t = if flat { self.flat_t + dt } else { 0.0 };
         if self.gear < self.spec.gears
             && self.locked
             && self.pedal > 0.02

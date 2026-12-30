@@ -1,8 +1,9 @@
 //! Two-stroke: ports plus crankcase pumping, and the kick start.
 
 use super::{Cylinder, Engine, Sums};
+use crate::detail::Clock;
 use crate::dsp::{Biquad, OnePole, Rng};
-use crate::math::{DT, GAM, PATM, PI, RGAS, SR, clamp};
+use crate::math::{GAM, PATM, PI, RGAS, clamp};
 use crate::pipe::{Volume, valve_flow};
 use crate::spec::EngineSpec;
 
@@ -11,6 +12,7 @@ pub(super) const KICK: f64 = 1.65;
 
 impl Engine {
     pub(super) fn step_two_stroke(&mut self, c: &mut Cylinder, d_theta: f64, sums: &mut Sums) {
+        let dt = self.clock.dt;
         let mut a = self.theta_deg - c.s.fire_deg;
         if a < 0.0 {
             a += 360.0;
@@ -26,7 +28,7 @@ impl Engine {
         let vcc_old = 2.5 * self.vd - (c.v - self.vc);
         c.pcc *= (vcc_old / vcc).powf(1.35);
         if self.kick && self.omega < 1.0 {
-            c.p += (PATM - c.p) * DT * 6.0; // between two kicks it leaks past the rings
+            c.p += (PATM - c.p) * dt * 6.0; // between two kicks it leaks past the rings
         }
         self.compress(c, vn, ph, d_theta, c.pcc, sums);
         if self.spec.reduction_start && c.burning && c.xb > 0.0 {
@@ -38,10 +40,10 @@ impl Engine {
         // transfer ports: crankcase -> cylinder
         let transfer = self.a_in * 1.9 * self.opening(a, self.spec.ivo, 360.0 - self.spec.ivo);
         if transfer > 1e-9 {
-            let z = GAM * c.pcc * DT / vcc;
-            let (md, _) = valve_flow(c.gas(), c.pcc, 330.0, z, transfer);
-            c.intake_mass(md, true);
-            c.pcc += GAM * RGAS * 330.0 * md * DT / vcc;
+            let z = GAM * c.pcc * dt / vcc;
+            let (md, _) = valve_flow(c.gas(), c.pcc, 330.0, z, transfer, dt);
+            c.intake_mass(md, true, dt);
+            c.pcc += GAM * RGAS * 330.0 * md * dt / vcc;
         }
         // reed valve: intake -> crankcase, one way only
         c.runner.arrive_cool();
@@ -50,8 +52,8 @@ impl Engine {
         if pp > c.pcc {
             let md;
             let crankcase = Volume { p: c.pcc, t: 330.0, v: vcc };
-            (md, up) = valve_flow(crankcase, pp, 305.0, c.runner.z, self.a_in * 1.1);
-            c.pcc -= GAM * RGAS * 305.0 * md * DT / vcc;
+            (md, up) = valve_flow(crankcase, pp, 305.0, c.runner.z, self.a_in * 1.1, dt);
+            c.pcc -= GAM * RGAS * 305.0 * md * dt / vcc;
         }
         self.finish_runner(c, up, sums);
     }
@@ -89,20 +91,21 @@ pub(super) struct KickStart {
 
 impl KickStart {
     /// Resets it for a new start. Does not allocate.
-    pub(super) fn engage(&mut self, s: &EngineSpec) {
+    pub(super) fn engage(&mut self, s: &EngineSpec, clock: Clock) {
         let [first, ..] = s.block;
         let pitch = (first / 1300.0).sqrt();
         *self = Self {
-            lever: Biquad::bandpass(260.0 * pitch, 2.0, SR),
-            casing: Biquad::bandpass(900.0 * pitch, 1.2, SR),
-            gears: Biquad::bandpass(2500.0 * pitch, 1.0, SR),
-            soft: OnePole::new(7000.0, SR),
+            lever: Biquad::bandpass(260.0 * pitch, 2.0, clock.sr),
+            casing: Biquad::bandpass(900.0 * pitch, 1.2, clock.sr),
+            gears: Biquad::bandpass(2500.0 * pitch, 1.0, clock.sr),
+            soft: OnePole::new(7000.0, clock.sr),
             ..Self::default()
         };
     }
 
     /// Torque at the crank.
-    pub(super) fn step(&mut self, omega: f64, cold: f64, on: bool) -> f64 {
+    pub(super) fn step(&mut self, omega: f64, cold: f64, on: bool, clock: Clock) -> f64 {
+        let dt = clock.dt;
         if !on {
             self.stage = Stage::Rest;
             self.time = 0.0;
@@ -115,7 +118,7 @@ impl KickStart {
             self.turns = 0.0;
             self.thump = 1.0;
         }
-        self.time += DT;
+        self.time += dt;
         if self.stage == Stage::Slack && self.time > 0.070 {
             self.stage = Stage::Pushing;
             self.clack = 1.0;
@@ -135,28 +138,29 @@ impl KickStart {
         }
         let pushing = self.stage == Stage::Pushing;
         let to = if pushing { clamp(1.15 - omega / (125.0 - 25.0 * cold), 0.0, 1.0) } else { 0.0 };
-        self.push += (to - self.push) * DT * 300.0;
+        self.push += (to - self.push) * dt * 300.0;
         if pushing {
-            self.turns += omega * DT / (2.0 * PI);
+            self.turns += omega * dt / (2.0 * PI);
         }
         24.0 * self.push // Nm
     }
 
-    pub(super) fn sound(&mut self, rng: &mut Rng) -> f64 {
-        self.thump -= self.thump * DT * 90.0;
-        self.knock += (self.thump - self.knock) * DT * 900.0;
-        self.clack -= self.clack * DT * 330.0;
-        self.hit += (self.clack - self.hit) * DT * 5000.0;
+    pub(super) fn sound(&mut self, rng: &mut Rng, clock: Clock) -> f64 {
+        let dt = clock.dt;
+        self.thump -= self.thump * dt * 90.0;
+        self.knock += (self.thump - self.knock) * dt * 900.0;
+        self.clack -= self.clack * dt * 330.0;
+        self.hit += (self.clack - self.hit) * dt * 5000.0;
         let mesh = match self.stage {
             Stage::Pushing => 0.3 + 0.7 * self.push,
             Stage::AtStop => 0.25,
             _ => 0.0,
         };
-        self.mesh += (mesh - self.mesh) * DT * 100.0;
+        self.mesh += (mesh - self.mesh) * dt * 100.0;
         if self.knock < 1e-6 && self.hit < 1e-6 && self.mesh < 1e-6 {
             return 0.0;
         }
-        let n = rng.bi();
+        let n = rng.hiss(clock);
         let low = self.lever.run(self.knock * (0.6 + n));
         let x = self.hit * (0.4 + n) + 0.065 * self.mesh * n;
         self.soft.lp(0.30 * low + 0.045 * (self.casing.run(x) + 1.2 * self.gears.run(x) + 0.25 * x))

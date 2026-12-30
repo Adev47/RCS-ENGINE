@@ -1,5 +1,6 @@
 //! Noise, filters and delay lines.
 
+use crate::detail::Clock;
 use crate::math::{Lanes, PI, lp_coef};
 
 /// xorshift32 noise, the same sequence as the original.
@@ -46,6 +47,12 @@ impl Rng {
     #[inline]
     pub fn bi(&mut self) -> f64 {
         self.uni() * 2.0 - 1.0
+    }
+
+    /// Noise for a filter: as loud at any step length.
+    #[inline]
+    pub(crate) fn hiss(&mut self, clock: Clock) -> f64 {
+        self.bi() * clock.noise
     }
 
     /// Roughly normal, from four draws. Their sum is exact, so their order does not matter.

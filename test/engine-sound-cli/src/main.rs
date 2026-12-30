@@ -3,7 +3,9 @@
 mod check;
 mod wav;
 
-use engine_sound::{AutoDriver, Engine, EngineSpec, Mic, OUTPUT_RATE, SpecError, Studio, presets};
+use engine_sound::{
+    AutoDriver, Calibration, Detail, Engine, EngineSpec, Mic, OUTPUT_RATE, SpecError, Studio, presets,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{fmt, fs, io, thread};
@@ -13,7 +15,9 @@ engine-sound-cli --list                                 list the engines
 engine-sound-cli --render <n> <file.wav> [sec] [mic]    write one engine (mic: 0 outside, 1 engine bay, 2 cabin)
 engine-sound-cli --render-all <folder> [sec]            write every engine
 engine-sound-cli --trace <n> <file.wav> [sec] [mic]     the same as --render, and print what the engine does
-engine-sound-cli --test                                 check every engine on this computer";
+engine-sound-cli --test                                 check every engine on this computer
+
+Add --light at the end to render with half the work, as for cars that are far away.";
 
 #[derive(Debug)]
 enum Error {
@@ -52,6 +56,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[&str]) -> Result<(), Error> {
+    let (args, detail) = match args {
+        [cmd @ ("--render" | "--render-all" | "--trace"), rest @ .., "--light"] => {
+            (&[&[*cmd], rest].concat()[..], Detail::Light)
+        }
+        _ => (args, Detail::Full),
+    };
     let specs = presets::all();
     match args {
         ["--list"] => {
@@ -70,13 +80,16 @@ fn run(args: &[&str]) -> Result<(), Error> {
                 Some(&"2") => Mic::Cabin,
                 Some(_) => return Err(Error::Usage("mic must be 0 to 2".into())),
             };
-            println!("{}", render(spec, Path::new(path), seconds(rest.first())?, mic, *cmd == "--trace")?);
+            println!(
+                "{}",
+                render(spec, detail, Path::new(path), seconds(rest.first())?, mic, *cmd == "--trace")?
+            );
             Ok(())
         }
         ["--render-all", folder, rest @ ..] if rest.len() <= 1 => {
             let folder = Path::new(folder);
             fs::create_dir_all(folder).map_err(|e| Error::Write(folder.into(), e))?;
-            render_all(&specs, folder, seconds(rest.first())?)
+            render_all(&specs, detail, folder, seconds(rest.first())?)
         }
         ["--test"] => check::all(&specs),
         ["--help" | "-h"] => {
@@ -108,10 +121,10 @@ fn for_each_engine<T: Send>(specs: &[EngineSpec], job: impl Fn(usize, &EngineSpe
     results
 }
 
-fn render_all(specs: &[EngineSpec], folder: &Path, seconds: f64) -> Result<(), Error> {
+fn render_all(specs: &[EngineSpec], detail: Detail, folder: &Path, seconds: f64) -> Result<(), Error> {
     let done = for_each_engine(specs, |i, spec| {
         let path = folder.join(format!("{:02}_{}.wav", i + 1, file_name(&spec.name)));
-        render(spec, &path, seconds, Mic::Outside, false)
+        render(spec, detail, &path, seconds, Mic::Outside, false)
     });
     for line in done {
         println!("{}", line?);
@@ -120,10 +133,17 @@ fn render_all(specs: &[EngineSpec], folder: &Path, seconds: f64) -> Result<(), E
 }
 
 /// Lets the auto-driver drive, writes a WAV file and returns a line about it.
-fn render(spec: &EngineSpec, path: &Path, seconds: f64, mic: Mic, trace: bool) -> Result<String, Error> {
+fn render(
+    spec: &EngineSpec,
+    detail: Detail,
+    path: &Path,
+    seconds: f64,
+    mic: Mic,
+    trace: bool,
+) -> Result<String, Error> {
     const BLOCK: usize = 256;
     let rate = f64::from(OUTPUT_RATE);
-    let mut engine = Engine::new(spec.clone(), 0)?;
+    let mut engine = Engine::with_detail(spec.clone(), 0, &Calibration::measure(spec)?, detail)?;
     let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
     studio.set_mic(mic);
     studio.set_volume(0.9);

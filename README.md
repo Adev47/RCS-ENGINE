@@ -18,12 +18,13 @@ dashboard, keyboard, gamepad and live audio output are not part of the port.
 
 On an i7-13700KF, one running engine takes 3 to 13 % of a core, depending on the model (the Muscle V8: 7 %), and
 less than 1 % when it is switched off. Eight different cars on one thread take 66 % of the time a buffer lasts on
-average, and 82 % at worst. Engines share nothing, so more cars can go on more threads. To measure yours:
+average with full detail, and 32 % with light detail. Engines share nothing, so more cars can go on more threads. To measure yours:
 
 ```shell
 cargo run --release -p engine-sound --example cost               # every engine
 cargo run --release -p engine-sound --example traffic            # many cars at once
 cargo run --release -p engine-sound --example traffic -- 20 3    # 20 cars on 3 threads
+cargo run --release -p engine-sound --example traffic -- 20 3 light
 ```
 
 ### Use it
@@ -43,6 +44,9 @@ studio.render(&mut engine, &mut buffer);
 
 - `hold()` and `render()` use no allocation, lock or I/O, and do not panic.
 - For several cars of one model, call `Calibration::measure` once and `Engine::with_calibration` for each car.
+- For cars that are far away, `Engine::with_detail(spec, seed, &levels, Detail::Light)` halves the work. Held at a
+  steady speed, it stays within 1.5 dB of the full sound, mostly with a little less treble. Choose when you build
+  the engine: it cannot change later.
 - An engine that is switched off and silent sleeps, and costs almost nothing.
 
 ### Command line
@@ -51,6 +55,7 @@ studio.render(&mut engine, &mut buffer);
 cargo run --release -p engine-sound-cli -- --render 1 v8.wav 45     # 45 s of engine 1 from outside
 cargo run --release -p engine-sound-cli -- --render 1 v8.wav 45 2   # from the cabin (1 = engine bay)
 cargo run --release -p engine-sound-cli -- --render-all wavs 45     # every engine
+cargo run --release -p engine-sound-cli -- --render 1 v8.wav 45 0 --light   # half the work
 cargo run --release -p engine-sound-cli -- --test                   # check every engine
 ```
 

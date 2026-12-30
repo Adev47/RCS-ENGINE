@@ -1,5 +1,6 @@
 //! Compares each building block with values written by the original C++ (tools/cpp-ref, `ref golden`).
 
+use engine_sound::Detail;
 use engine_sound::dsp::{Biquad, Delay, OnePole, Rng};
 use engine_sound::pipe::{Pipe, PipeShape, Volume, valve_flow};
 
@@ -93,15 +94,10 @@ fn delay_survives_any_input() {
 #[test]
 fn pipe() {
     let mut r = Rng::default();
-    let mut p = Pipe::new(PipeShape {
-        len: 1.3,
-        area: 0.0038,
-        c: 546.25,
-        rho: 0.40,
-        loss_hz: 8000.0,
-        gain: 0.97,
-        steep: 0.9,
-    });
+    let mut p = Pipe::new(
+        PipeShape { len: 1.3, area: 0.0038, c: 546.25, rho: 0.40, loss_hz: 8000.0, gain: 0.97, steep: 0.9 },
+        Detail::Full,
+    );
     let mut ours = Vec::new();
     for i in 0..6000 {
         p.arrive(0.9 + 0.1 * r.uni(), 0.8);
@@ -123,7 +119,7 @@ fn valve() {
         let pp = 5000.0 + 3e5 * r.uni();
         let tp = 300.0 + 600.0 * r.uni();
         let z = 1e4 + 3e5 * r.uni();
-        let (mass, volume) = valve_flow(from, pp, tp, z, 1e-3 * r.uni());
+        let (mass, volume) = valve_flow(from, pp, tp, z, 1e-3 * r.uni(), 1.0 / SR);
         ours.extend([mass, volume]);
     }
     close("valve", &ours);

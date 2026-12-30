@@ -1,7 +1,7 @@
 //! What happens inside the cylinders.
 
 use super::{Cylinder, Engine, Sums};
-use crate::math::{DT, GAM, Lanes, PATM, PI, RGAS, clamp, max, min, smooth01};
+use crate::math::{GAM, Lanes, PATM, PI, RGAS, clamp, max, min, smooth01};
 use crate::pipe::{Volume, valve_flow};
 use crate::spec::Kind;
 
@@ -33,8 +33,8 @@ impl Cylinder {
     }
 
     /// Moves mass across the cylinder's boundary, `md` > 0 leaves. `fresh`: share of incoming gas that can burn.
-    fn move_mass(&mut self, md: f64, t_in: f64, fresh: f64, two_stroke: bool) {
-        let dm = md * DT;
+    fn move_mass(&mut self, md: f64, t_in: f64, fresh: f64, two_stroke: bool, dt: f64) {
+        let dm = md * dt;
         if dm >= 0.0 {
             let f = min(0.5, dm / self.m);
             self.p -= GAM * RGAS * self.t * dm / self.v;
@@ -51,15 +51,15 @@ impl Cylinder {
         self.t = self.p * self.v / (self.m * RGAS);
     }
 
-    pub(super) fn intake_mass(&mut self, md: f64, two_stroke: bool) {
+    pub(super) fn intake_mass(&mut self, md: f64, two_stroke: bool, dt: f64) {
         if md >= 0.0 {
-            self.back += md * DT * (1.0 - self.mf / self.m);
-            self.move_mass(md, 315.0, 1.0, two_stroke);
+            self.back += md * dt * (1.0 - self.mf / self.m);
+            self.move_mass(md, 315.0, 1.0, two_stroke, dt);
         } else {
-            let burnt = min(self.back, -md * DT); // re-breathes its own exhaust first
+            let burnt = min(self.back, -md * dt); // re-breathes its own exhaust first
             self.back -= burnt;
-            let share = burnt / max(1e-12, -md * DT);
-            self.move_mass(md, 315.0 + 250.0 * burnt / max(1e-12, -md * DT), 1.0 - share, two_stroke);
+            let share = burnt / max(1e-12, -md * dt);
+            self.move_mass(md, 315.0 + 250.0 * burnt / max(1e-12, -md * dt), 1.0 - share, two_stroke, dt);
         }
     }
 }
@@ -166,13 +166,14 @@ impl Engine {
         under: f64,
         sums: &mut Sums,
     ) {
+        let dt = self.clock.dt;
         let p0 = c.p;
         let r = (vn - c.v) / vn;
         c.p *= 1.0 - GAM * r + 0.5 * GAM * (GAM - 1.0) * r * r;
         let mut dq = c.burn_heat(ph, self.spec.diesel);
         c.t = c.p * vn / (c.m * RGAS);
         let h_a = 1500.0 * self.piston_a * (0.25 + c.p * 4e-7) * (0.4 + self.omega * 2.2e-3);
-        dq -= h_a * (c.t - 460.0) * DT * 2.2 * self.spec.walls;
+        dq -= h_a * (c.t - 460.0) * dt * 2.2 * self.spec.walls;
         c.p += (GAM - 1.0) * dq / vn;
         if c.p < 3000.0 {
             c.p = 3000.0;
@@ -186,13 +187,15 @@ impl Engine {
 
     /// Opens the exhaust by `area` and draws the noise of its jet. [`Engine::exhaust_flow`] does the rest.
     pub(super) fn open_exhaust(&mut self, c: &mut Cylinder, area: f64) {
+        let clock = self.clock;
         c.ex_area = area;
         if area > 1e-9 {
-            c.jet = self.rng.bi();
+            c.jet = self.rng.hiss(clock);
         }
     }
 
     pub(super) fn exhaust_flow(&mut self, c: &mut Cylinder) {
+        let dt = self.clock.dt;
         let area = c.ex_area;
         if area <= 1e-9 {
             c.ux = 0.0;
@@ -201,8 +204,8 @@ impl Engine {
         let shape = self.shape_hiss();
         let Some(h) = self.headers.get_mut(c.header) else { return };
         let pp = PATM + 2.0 * h.pipe.out_near() + h.pipe.z * (h.u_last - c.ux);
-        let (md, dry) = valve_flow(c.gas(), pp, 850.0, h.pipe.z, area);
-        c.move_mass(md, 850.0, 0.0, self.spec.kind == Kind::TwoStroke);
+        let (md, dry) = valve_flow(c.gas(), pp, 850.0, h.pipe.z, area, dt);
+        c.move_mass(md, 850.0, 0.0, self.spec.kind == Kind::TwoStroke, dt);
         let up = dry * (1.0 + 0.04 * self.rush * self.spec.ex_noise * c.jet); // turbulent jet at the valve
         let Lanes([sound, hiss]) = &mut h.u;
         if shape {
@@ -211,13 +214,14 @@ impl Engine {
         }
         c.ux = up;
         *sound += up;
-        self.ex_flow += max(0.0, md) * DT * 6.0;
+        self.ex_flow += max(0.0, md) * dt * 6.0;
     }
 
     /// All cylinders of a four-stroke or rotary. Three passes, so that the processor can work on several cylinders
     /// at once: they do not depend on each other within a step. The first pass makes every random draw, in the
     /// original's order.
     pub(super) fn step_four_strokes(&mut self, cyls: &mut [Cylinder], d_theta: f64, sums: &mut Sums) {
+        let dt = self.clock.dt;
         for c in &mut *cyls {
             let mut sh = self.theta_deg - c.s.fire_deg;
             if sh < 0.0 {
@@ -247,8 +251,8 @@ impl Engine {
             if c.in_area > 1e-9 {
                 let pp = PATM + 2.0 * c.runner.out_near();
                 let md;
-                (md, up) = valve_flow(c.gas(), pp, 315.0, c.runner.z, c.in_area);
-                c.intake_mass(md, false);
+                (md, up) = valve_flow(c.gas(), pp, 315.0, c.runner.z, c.in_area, dt);
+                c.intake_mass(md, false, dt);
             }
             self.finish_runner(c, up, sums);
         }

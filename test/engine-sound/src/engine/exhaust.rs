@@ -1,7 +1,7 @@
 //! Collectors, mufflers, tailpipes, their hiss, and the pops.
 
 use super::{Bank, Engine, Header};
-use crate::math::{DT, Lanes, clamp, max, min, smooth01};
+use crate::math::{Lanes, clamp, max, min, smooth01};
 use crate::spec::Kind;
 
 /// How the tailpipes sound in this step.
@@ -18,8 +18,9 @@ struct Tone {
 
 impl Engine {
     pub(super) fn advance_hiss(&mut self) {
+        let dt = self.clock.dt;
         self.suction = 0.0;
-        self.hiss_depth += (0.32 + 0.68 * smooth01(self.thr / 0.18) - self.hiss_depth) * DT * 20.0;
+        self.hiss_depth += (0.32 + 0.68 * smooth01(self.thr / 0.18) - self.hiss_depth) * dt * 20.0;
         let coast = self.want < 0.02 && self.rpm() > 1.45 * self.spec.idle;
         let active = self.ignition
             && self.start_t < 0.0
@@ -28,12 +29,13 @@ impl Engine {
             && !coast
             && !self.overrun
             && self.coasting == 0.0;
-        self.hiss_blend = clamp(self.hiss_blend + DT * if active { 15.0 } else { -200.0 }, 0.0, 1.0);
+        self.hiss_blend = clamp(self.hiss_blend + dt * if active { 15.0 } else { -200.0 }, 0.0, 1.0);
     }
 
     /// Returns what the microphones at the left and right tailpipe hear.
     pub(super) fn step_exhaust(&mut self) -> (f64, f64) {
-        self.ex_flow -= self.ex_flow * DT * 6.0;
+        let dt = self.clock.dt;
+        self.ex_flow -= self.ex_flow * dt * 6.0;
         let turning = self.starter > 0.0 || self.catch_t > 0.0;
         let steady = self.plain || self.spec.diesel;
         let fading = |now: f64, seconds: f64| {
@@ -42,7 +44,7 @@ impl Engine {
             } else if turning {
                 1.0
             } else {
-                max(0.0, now - DT / seconds)
+                max(0.0, now - dt / seconds)
             }
         };
         // 0 with no flow, 1 from about 70% of the redline at full load.
@@ -52,7 +54,7 @@ impl Engine {
         let load =
             if self.in_cabin || self.plain || self.spec.pump_injector { 1.0 } else { max(pull, self.fresh) };
         if !self.plain {
-            self.loose += (self.spec.bare * clamp(2.0 * pull - 1.0, 0.0, 1.0) - self.loose) * DT / 0.4;
+            self.loose += (self.spec.bare * clamp(2.0 * pull - 1.0, 0.0, 1.0) - self.loose) * dt / 0.4;
         }
         // A diesel knocks and hisses in full, except rolling along with little gas.
         self.ease = if self.plain {
@@ -71,16 +73,16 @@ impl Engine {
         } else if turning {
             0.0
         } else {
-            min(1.0, self.warm + DT / 2.0)
+            min(1.0, self.warm + dt / 2.0)
         };
         let least = 0.20 + 0.24 * self.warm;
-        self.calm += (least + (1.0 - least) * load * load - self.calm) * DT / 0.15;
+        self.calm += (least + (1.0 - least) * load * load - self.calm) * dt / 0.15;
         self.rush = load + self.ease * (self.calm - load);
         if self.spec.pump_injector && !self.mute_extras {
             self.rush += self.injector.running * (0.09 + 0.59 * pull - self.rush);
         }
         // Only a little air moves before the first burn.
-        self.air += ((if self.catch_t > 0.0 { 0.3 } else { 1.0 }) - self.air) * DT * 20.0;
+        self.air += ((if self.catch_t > 0.0 { 0.3 } else { 1.0 }) - self.air) * dt * 20.0;
         self.rush *= self.air;
         // An open pipe end sends the lowest notes back in. The faster the gas, the more of them escape.
         let tone = Tone {
@@ -186,12 +188,14 @@ impl Engine {
         inside: f64,
         tone: Tone,
     ) -> f64 {
+        let clock = self.clock;
+        let dt = clock.dt;
         let flow = (out_f - back).abs();
-        b.flow += (flow - b.flow) * DT * 6.0;
+        b.flow += (flow - b.flow) * dt * 6.0;
         let gust = 0.8 * self.spec.puffs * self.ease * (1.0 - tone.load);
         let puff = 1.0 - gust + gust * min(flow / (b.flow + 1e-9), 4.0); // at low load it hisses in puffs
         b.n1.a = tone.bright;
-        let mut nz = b.n1.lp(self.rng.bi());
+        let mut nz = b.n1.lp(self.rng.hiss(clock));
         nz -= b.n2.lp(nz);
         nz *= flow * puff * 0.022 * self.rush * self.spec.ex_noise * self.pickup_hiss();
         nz *= 1.0 - (1.0 - self.spec.idle_hiss) * self.ease * (1.0 - tone.load);
@@ -216,13 +220,15 @@ impl Engine {
 
     /// Unburnt mixture lighting up in the hot exhaust: the pops and bangs.
     fn afterfire(&mut self, b: &mut Bank) -> f64 {
-        b.fuel -= b.fuel * DT * (1.6 + 40.0 * self.spec.catalyst);
+        let clock = self.clock;
+        let dt = clock.dt;
+        b.fuel -= b.fuel * dt * (1.6 + 40.0 * self.spec.catalyst);
         if b.pop_env < 0.02 {
             let unit = self.vd * 1.2;
             let f = b.fuel / unit;
             if f > 0.15
                 && self.heat > 0.12
-                && self.rng.uni() < DT * min(f, 6.0) * 7.0 * (0.15 + self.spec.crackle)
+                && self.rng.uni() < dt * min(f, 6.0) * 7.0 * (0.15 + self.spec.crackle)
             {
                 b.pop_amp = min(f, 4.0) * (0.25 + self.rng.uni()) * unit * 55000.0;
                 b.pop_env = 1.0;
@@ -235,9 +241,9 @@ impl Engine {
         if b.pop_tail <= 1e-4 {
             return 0.0;
         }
-        b.pop_env -= b.pop_env * DT / b.pop_tau;
-        b.pop_tail -= b.pop_tail * DT / (b.pop_tau * 4.0);
-        b.pop_rise += (1.0 - b.pop_rise) * DT / 0.00012;
+        b.pop_env -= b.pop_env * dt / b.pop_tau;
+        b.pop_tail -= b.pop_tail * dt / (b.pop_tau * 4.0);
+        b.pop_rise += (1.0 - b.pop_rise) * dt / 0.00012;
         // The burning pocket swells, then shrinks again as it cools: a crack, not a thud.
         // Limited so it never exceeds a strong blowdown pulse.
         let swell = (b.pop_env - 0.25 * b.pop_tail) * b.pop_rise;
@@ -248,7 +254,7 @@ impl Engine {
             clamp(self.rpm() / self.spec.idle - 1.0, 0.3, 1.0)
         };
         clamp(b.pop_amp * 1.25 * swell, -0.25, 0.60)
-            * (1.0 + 0.5 * self.rng.bi())
+            * (1.0 + 0.5 * self.rng.hiss(clock))
             * (0.25 + 0.75 * self.warm)
             * near_idle
     }

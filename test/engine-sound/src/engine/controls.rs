@@ -1,24 +1,25 @@
 //! Idle control, rev limiter, fuel cut and starting.
 
 use super::Engine;
-use crate::math::{DT, clamp, max, min, smooth01};
+use crate::math::{clamp, max, min, smooth01};
 
 impl Engine {
     /// A cold engine catches a few cylinders at a time, flares up, then falls to a fast idle that eases down as
     /// it warms. Engines with little room above idle flare less.
     fn warm_up(&mut self) {
+        let dt = self.clock.dt;
         if self.cool_t > 0.0 && self.omega < 1.0 {
             // stood still for a moment
-            self.cool_t -= DT;
+            self.cool_t -= dt;
             if self.cool_t <= 0.0 {
                 self.cold = 1.0;
                 self.start();
             }
         }
         self.cold += if self.ignition && self.catch_t <= 0.0 {
-            -self.cold * DT / 3.5
+            -self.cold * dt / 3.5
         } else {
-            (1.0 - self.cold) * DT / 60.0
+            (1.0 - self.cold) * dt / 60.0
         };
         let s = &self.spec;
         let room = clamp((s.redline / s.idle - 2.0) / 7.0, 0.2, 1.0);
@@ -32,7 +33,7 @@ impl Engine {
             return;
         }
         if self.catch_t <= 0.0 {
-            self.start_t += DT;
+            self.start_t += dt;
         }
         let t = self.start_t;
         if s.reduction_start {
@@ -53,6 +54,7 @@ impl Engine {
     }
 
     pub(super) fn controls(&mut self) {
+        let dt = self.clock.dt;
         self.warm_up();
         let r = self.rpm();
         let red = self.spec.redline;
@@ -63,7 +65,7 @@ impl Engine {
 
         // Idle governor: bleeds in just enough air (diesel: fuel) to keep the engine turning.
         let err = clamp((idle * self.goal - r) / idle, -1.0, 1.0);
-        self.rate_lp += ((r - self.last_rpm) / (DT * idle) - self.rate_lp) * DT * 12.0; // idle speeds gained per second
+        self.rate_lp += ((r - self.last_rpm) / (dt * idle) - self.rate_lp) * dt * 12.0; // idle speeds gained per second
         self.last_rpm = r;
         if self.ignition
             && !self.hold_rpm
@@ -76,7 +78,7 @@ impl Engine {
         {
             let (rate, most) = if diesel { (0.35, 0.45) } else { (0.014, 0.08) };
             let pace = if self.start_t >= 0.0 { 3.0 } else { 1.0 };
-            self.idle_trim = clamp(self.idle_trim + clamp(err, -0.3, 0.4) * DT * pace * rate, 0.0005, most);
+            self.idle_trim = clamp(self.idle_trim + clamp(err, -0.3, 0.4) * dt * pace * rate, 0.0005, most);
         }
         if self.starter > 0.0 {
             self.first_fuel = diesel && !self.plain;
@@ -102,7 +104,7 @@ impl Engine {
             1.0
         };
         // Opening it in one step clicks.
-        self.plate = if self.ignition { min(1.0, self.plate + DT / 0.15) } else { 0.0 };
+        self.plate = if self.ignition { min(1.0, self.plate + dt / 0.15) } else { 0.0 };
         self.thr *= self.plate;
         self.idle_air *= self.plate;
         if self.spec.reduction_start && self.start_t >= 0.0 {
@@ -115,7 +117,7 @@ impl Engine {
         // first gear uses it as launch control, at a lower speed.
         let lim = if self.launch_hold { idle + 0.42 * (red - idle) } else { red };
         if self.limiting {
-            self.limit_hold -= DT;
+            self.limit_hold -= dt;
             if !self.hold_rpm && self.limit_hold <= 0.0 && r < lim * 0.978 {
                 self.limiting = false;
             }
@@ -140,9 +142,9 @@ impl Engine {
         } else {
             -4.0
         };
-        self.fuel_cut = clamp(self.fuel_cut + DT * cut, 0.0, 1.0);
+        self.fuel_cut = clamp(self.fuel_cut + dt * cut, 0.0, 1.0);
         self.coasting =
-            if !self.plain && (self.overrun || self.fuel_cut > 0.0) { self.coasting + DT } else { 0.0 };
+            if !self.plain && (self.overrun || self.fuel_cut > 0.0) { self.coasting + dt } else { 0.0 };
         if self.catch_t > 0.0 {
             // still cranking, not caught yet
             if self.spec.reduction_start && !self.kick {
@@ -156,14 +158,14 @@ impl Engine {
                     self.catch_t = 0.0;
                 }
             } else {
-                self.catch_t -= DT;
+                self.catch_t -= dt;
             }
         }
         self.spark = self.ignition && !self.cut_spark && !self.limiting && self.catch_t <= 0.0;
 
         if self.starter > 0.0 {
-            self.starter -= DT;
-            self.kick_t += DT;
+            self.starter -= dt;
+            self.kick_t += dt;
             let held = self.spec.reduction_start && self.start_t <= self.light_hold();
             if r > idle * (if self.drive.bike { 1.0 } else { 0.7 }) && self.catch_t <= 0.0 && !held {
                 self.starter = 0.0;
@@ -178,6 +180,6 @@ impl Engine {
 
         self.forced_induction();
         let load = clamp(self.ex_flow / self.ex_flow_ref, 0.0, 1.0);
-        self.heat += (load - self.heat) * DT * 1.2;
+        self.heat += (load - self.heat) * dt * 1.2;
     }
 }

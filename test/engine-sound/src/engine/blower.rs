@@ -1,8 +1,9 @@
 //! Turbo, blow-off valve, supercharger and propeller.
 
 use super::Engine;
+use crate::detail::Clock;
 use crate::dsp::OnePole;
-use crate::math::{DT, PI, SR, clamp, min, smooth01};
+use crate::math::{PI, clamp, min, smooth01};
 use crate::spec::{Blown, BoostValve};
 
 #[derive(Clone, Debug)]
@@ -26,7 +27,7 @@ pub(super) struct Blower {
 }
 
 impl Blower {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(clock: Clock) -> Self {
         Self {
             turbo: 0.0,
             last_thr: 0.0,
@@ -37,11 +38,11 @@ impl Blower {
             ph_roots: 0.0,
             ph_prop: 0.0,
             wob: 0.0,
-            bov_lp: OnePole::new(5200.0, SR),
-            bov_hp: OnePole::new(900.0, SR),
-            prop_lp: OnePole::new(700.0, SR),
-            prop_hp: OnePole::new(60.0, SR),
-            rush_lp: OnePole::new(9000.0, SR),
+            bov_lp: OnePole::new(5200.0, clock.sr),
+            bov_hp: OnePole::new(900.0, clock.sr),
+            prop_lp: OnePole::new(700.0, clock.sr),
+            prop_hp: OnePole::new(60.0, clock.sr),
+            rush_lp: OnePole::new(9000.0, clock.sr),
         }
     }
 }
@@ -49,6 +50,7 @@ impl Blower {
 impl Engine {
     /// Sets the boost.
     pub(super) fn forced_induction(&mut self) {
+        let dt = self.clock.dt;
         let full = self.spec.boost_bar * 1e5;
         let b = &mut self.blower;
         match self.spec.blown {
@@ -57,7 +59,7 @@ impl Engine {
                 let drive = clamp(self.ex_flow / self.ex_flow_ref, 0.0, 1.6);
                 let target = min(1.0, drive.powf(0.8) * (0.25 + 0.75 * self.thr));
                 let tau = (if target > b.turbo { 0.55 } else { 0.85 }) * self.spec.spool;
-                b.turbo += (target - b.turbo) * DT / tau;
+                b.turbo += (target - b.turbo) * dt / tau;
                 self.boost = full * b.turbo * b.turbo;
                 if b.last_thr - self.thr_lp > 0.35
                     && self.boost > 0.22e5
@@ -69,9 +71,9 @@ impl Engine {
                     b.bov_phase = 0.0;
                 }
                 if self.spec.bov == BoostValve::BlowOff && b.bov_t > 0.52 {
-                    b.turbo -= b.turbo * DT / 0.135; // loses 20% in 30 ms; at once clicks
+                    b.turbo -= b.turbo * dt / 0.135; // loses 20% in 30 ms; at once clicks
                 }
-                b.last_thr += (self.thr_lp - b.last_thr) * DT * 9.0;
+                b.last_thr += (self.thr_lp - b.last_thr) * dt * 9.0;
             }
             Blown::Roots => {
                 let speed = self.omega * 60.0 / (2.0 * PI) / self.spec.redline;
@@ -81,6 +83,8 @@ impl Engine {
     }
 
     pub(super) fn blower_sound(&mut self) -> f64 {
+        let clock = self.clock;
+        let dt = clock.dt;
         if self.mute_extras || self.spec.blown == Blown::None {
             return 0.0;
         }
@@ -88,10 +92,10 @@ impl Engine {
         let s = &self.spec;
         let b = &mut self.blower;
         let rng = &mut self.rng;
-        b.wob += 0.0006 * (rng.bi() - b.wob);
+        b.wob += clock.share(0.0006) * (rng.bi() - b.wob);
         if s.blown == Blown::Roots {
             // Meshing rotors: pitch locked to the crank, loudness follows boost.
-            b.ph_roots += self.omega / (2.0 * PI) * 2.15 * 6.0 * (1.0 + 0.004 * b.wob) * DT;
+            b.ph_roots += self.omega / (2.0 * PI) * 2.15 * 6.0 * (1.0 + 0.004 * b.wob) * dt;
             b.ph_roots -= b.ph_roots.floor();
             let p = 2.0 * PI * b.ph_roots;
             let lvl = (0.10 + 0.9 * self.boost / (s.boost_bar * 1e5)) * clamp(speed * 1.5, 0.0, 1.0);
@@ -105,24 +109,24 @@ impl Engine {
         }
 
         let rps = (250.0 + 2150.0 * b.turbo) / s.spool.sqrt(); // turbo shaft speed
-        b.ph_turbo += rps * (1.0 + 0.05 * b.wob) * DT;
+        b.ph_turbo += rps * (1.0 + 0.05 * b.wob) * dt;
         b.ph_turbo -= b.ph_turbo.floor();
         let lvl = b.turbo.powf(1.6) * (0.35 + 0.65 * self.thr);
         let mut y = ((2.0 * PI * b.ph_turbo).sin() * 0.55 + 0.30 * (4.0 * PI * b.ph_turbo).sin())
             * lvl
             * 0.075
             * s.whistle;
-        y += b.rush_lp.lp(rng.bi()) * lvl * b.turbo * 0.045 * s.whistle * s.turbo_hiss; // compressor rush
+        y += b.rush_lp.lp(rng.hiss(clock)) * lvl * b.turbo * 0.045 * s.whistle * s.turbo_hiss; // compressor rush
         if b.bov_t > 0.0 {
-            b.bov_t -= DT;
-            let nz = b.bov_hp.hp(b.bov_lp.lp(rng.bi()));
+            b.bov_t -= dt;
+            let nz = b.bov_hp.hp(b.bov_lp.lp(rng.hiss(clock)));
             if s.bov == BoostValve::BlowOff {
                 let t = 0.55 - b.bov_t;
                 y += nz * b.bov_amp * (-t * 8.5).exp() * (1.0 - (-t * 220.0).exp()) * 0.95;
             } else {
                 // compressor surge: "stu-tu-tu"
                 let t = 0.95 - b.bov_t;
-                b.bov_phase += (27.0 - 15.0 * t) * DT;
+                b.bov_phase += (27.0 - 15.0 * t) * dt;
                 b.bov_phase -= b.bov_phase.floor();
                 let chop = (-b.bov_phase * 5.5).exp() * (1.0 - (-b.bov_phase * 60.0).exp());
                 y += nz * b.bov_amp * chop * (-t * 2.6).exp() * 1.5;
@@ -133,12 +137,14 @@ impl Engine {
     }
 
     pub(super) fn prop_sound(&mut self) -> f64 {
+        let clock = self.clock;
+        let dt = clock.dt;
         if self.mute_extras {
             return 0.0;
         }
         let n = self.rpm() / self.spec.redline;
         let b = &mut self.blower;
-        b.ph_prop += self.omega / (2.0 * PI) * self.spec.prop_gear * f64::from(self.spec.prop_blades) * DT;
+        b.ph_prop += self.omega / (2.0 * PI) * self.spec.prop_gear * f64::from(self.spec.prop_blades) * dt;
         if b.ph_prop >= 1.0 {
             b.ph_prop -= b.ph_prop.floor();
             b.wob = 0.18 * self.rng.bi();
@@ -146,7 +152,7 @@ impl Engine {
         let w = 0.11 - 0.05 * clamp(n, 0.0, 1.0); // sharper near sonic tips
         let x = (b.ph_prop - 0.5) / w;
         let bump = -x * (-0.5 * x * x).exp();
-        let swish = b.prop_hp.hp(b.prop_lp.lp(self.rng.bi())) * (0.35 + 1.4 * (-0.5 * x * x).exp());
+        let swish = b.prop_hp.hp(b.prop_lp.lp(self.rng.hiss(clock))) * (0.35 + 1.4 * (-0.5 * x * x).exp());
         (bump * (1.0 + b.wob) + swish * 1.6) * clamp(n, 0.0, 1.1).powf(2.1) * self.spec.prop_level * 1.3
     }
 }

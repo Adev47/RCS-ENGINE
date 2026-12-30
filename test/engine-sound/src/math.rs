@@ -9,9 +9,6 @@ use std::ops::{Add, AddAssign, Div, Mul, Sub};
 pub(crate) const PI: f64 = std::f64::consts::PI;
 /// Output rate as a float.
 pub(crate) const RATE: f64 = OUTPUT_RATE as f64;
-/// Simulation rate, 2x oversampled.
-pub(crate) const SR: f64 = RATE * 2.0;
-pub(crate) const DT: f64 = 1.0 / SR;
 
 /// Air pressure, Pa.
 pub(crate) const PATM: f64 = 101325.0;
