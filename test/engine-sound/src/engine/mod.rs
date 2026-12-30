@@ -15,6 +15,7 @@ mod mechanical;
 mod starter;
 mod two_stroke;
 
+use crate::carry::{Carry, carry};
 use crate::detail::Clock;
 use crate::dsp::{Biquad, Delay, LanePole, OnePole, Rng};
 use crate::math::{Lanes, PATM, PI, clamp, max, smooth01};
@@ -145,6 +146,12 @@ struct Cylinder {
     runner: Pipe,
 }
 
+carry!(Cylinder {
+    v, p, t, m, mf, back, q, xb, burn_start, burn_dur, premixed, flash, burning, fires, ux, next_v, ex_area, in_area, jet, trim, pcc, last_ph, runner
+} stays {
+    s, header
+});
+
 /// Its waves have two lanes: the sound, and the hiss to subtract from it, which never reaches the cylinders.
 #[derive(Clone, Debug, Default)]
 struct Header {
@@ -154,12 +161,24 @@ struct Header {
     u_last: f64,
 }
 
+carry!(Header {
+    pipe, u, u_last
+} stays {
+
+});
+
 /// Follows how a flow pulses around its average.
 #[derive(Clone, Debug, Default)]
 struct Pulse {
     fast: OnePole,
     slow: OnePole,
 }
+
+carry!(Pulse {
+    fast, slow
+} stays {
+
+});
 
 impl Pulse {
     fn new(clock: Clock) -> Self {
@@ -205,6 +224,12 @@ struct Bank {
     distance: f64,
     tip_delta: f64,
 }
+
+carry!(Bank {
+    pipes, tip, edge, n1, n2, air, skip_hp, dull, skip, flow, fuel, pop_env, pop_tail, pop_amp, pop_rise, pop_tau, pj, f_in, pulse, travel, path, swirl, tip_delta
+} stays {
+    heads, pan_l, pan_r, flight, distance
+});
 
 /// A running engine, with the gearbox and car around it.
 ///
@@ -419,6 +444,12 @@ pub struct Engine {
     mute_extras: bool,
 }
 
+carry!(Engine {
+    hiss_delta, hiss_blend, road, wind, in_cabin, cyls, headers, banks, duct, duct_tip, in_noise, quiet_duct, quiet_tip, hiss_loss, hiss_tip, inlet_delay, inlet_pulse, suction, hiss_depth, rng, grit, plates, chain, airflow, growl, omega, theta_deg, pedal, thr, thr_lp, idle_trim, idle_air, idle_spark, rate_lp, last_rpm, brake, gas_target, brake_target, clutch_target, clutch_pedal, want, alpha, last_omega, p_plenum, boost, ex_flow, throttle_flow, loose, ease, hushed, fresh, still, air, hush, warm, calm, rush, heat, torque_lp, ignition, spark, first_fuel, plate, cold, start_t, catching, goal, catch_t, starter, kick_t, cool_t, coasting, fuel_cut, limit_hold, settling, limiting, overrun, cut_spark, hold_rpm, hold_omega, glide_t, gear, shift_from, shift_to, queued, shifting, swapped, quick, locked, automatic, launch_hold, stall_mode, shift_t, bite, twist, shaft_t, auto_wait, user_hold, matched_t, flat_t, launch_assist, vel, accel, wheel, slip, tyre_f, tc_cut, tc_held, show_t, tc_on, ph_gear, road_lp, wind_lp, wind_hp, scrub_lp, sq1, sq2, sq_env, clunk, res, drive, boot, puffing, injector, blower, flap, ringing, ring_lp, cranked, breath, dull_lp, link, links, clink, basket, tick, tick_lp, knock_hp, mech_lp
+} stays {
+    spec, clock, cycle, norm, vd, vc, crank_r, rod_l, piston_a, a_ex, a_in, a_thr, v_pl, ex_flow_ref, plain, rush_ref, ex_dull, ex_bright, in_dull, in_bright, peak_torque, drag_k, k_open, k_close, ratios, g_top, kick, g_ex, g_in, g_mech, mute_extras
+});
+
 /// Pedals ignore NaN: one would stay in the simulation for good.
 fn pedal(target: &mut f64, x: f64) {
     if !x.is_nan() {
@@ -436,6 +467,16 @@ impl Engine {
     pub fn new(spec: EngineSpec, seed: u32) -> Result<Self, SpecError> {
         let calibration = Calibration::measure(&spec)?;
         Self::with_calibration(spec, seed, &calibration)
+    }
+
+    /// Goes on exactly where `from`, an engine of the same model, is now.
+    pub(crate) fn continue_from(&mut self, from: &Self) {
+        let ratio = from.clock.sr / self.clock.sr;
+        self.carry(from, ratio);
+        if ratio != 1.0 {
+            self.drive.tune(&self.spec, self.clock);
+            self.boot.tune(&self.spec, self.clock);
+        }
     }
 
     /// The description it was built from.

@@ -53,6 +53,13 @@ pub(super) struct Airflow {
     ears: [Ear; 2],
 }
 
+impl crate::carry::Carry for Airflow {
+    /// It always runs at the output rate.
+    fn carry(&mut self, from: &Self, _: f64) {
+        self.clone_from(from);
+    }
+}
+
 impl Airflow {
     pub(super) fn new(rng: Rng) -> Self {
         let at = |fc| OnePole::new(fc, RATE);

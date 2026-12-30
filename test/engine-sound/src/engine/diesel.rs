@@ -1,6 +1,7 @@
 //! Compression ignition: when the fuel lights, the knock, and camshaft-driven injectors.
 
 use super::{Cylinder, Engine};
+use crate::carry::carry;
 use crate::detail::Clock;
 use crate::dsp::{Biquad, Rng};
 use crate::math::{GAM, clamp, max, min};
@@ -17,6 +18,12 @@ pub(super) struct PumpInjector {
     head: Biquad,
     needle: Biquad,
 }
+
+carry!(PumpInjector {
+    running, cam, seat, noise, head, needle
+} stays {
+
+});
 
 impl PumpInjector {
     pub(super) fn new(noise: Rng, clock: Clock) -> Self {

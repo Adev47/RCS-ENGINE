@@ -45,8 +45,9 @@ studio.render(&mut engine, &mut buffer);
 - `hold()` and `render()` use no allocation, lock or I/O, and do not panic.
 - For several cars of one model, call `Calibration::measure` once and `Engine::with_calibration` for each car.
 - For cars that are far away, `Engine::with_detail(spec, seed, &levels, Detail::Light)` halves the work. Held at a
-  steady speed, it stays within 1.5 dB of the full sound, mostly with a little less treble. Choose when you build
-  the engine: it cannot change later.
+  steady speed, it stays within 1.5 dB of the full sound, mostly with a little less treble. When a
+  car comes closer or drives away, `studio.switch(&mut near, &mut far, &mut buffer)` renders one buffer that fades
+  from one engine to the other. The second one goes on exactly where the first one is, so nothing clicks.
 - An engine that is switched off and silent sleeps, and costs almost nothing.
 
 ### Command line

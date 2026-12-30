@@ -1,6 +1,7 @@
 //! Two-stroke: ports plus crankcase pumping, and the kick start.
 
 use super::{Cylinder, Engine, Sums};
+use crate::carry::carry;
 use crate::detail::Clock;
 use crate::dsp::{Biquad, OnePole, Rng};
 use crate::math::{GAM, PATM, PI, RGAS, clamp};
@@ -69,6 +70,12 @@ enum Stage {
     BackUp,
 }
 
+impl crate::carry::Carry for Stage {
+    fn carry(&mut self, from: &Self, _: f64) {
+        *self = *from;
+    }
+}
+
 /// A boot lands on the lever, takes up the slack, then a ratchet bites and spins the crank.
 #[derive(Clone, Debug, Default)]
 pub(super) struct KickStart {
@@ -89,18 +96,25 @@ pub(super) struct KickStart {
     soft: OnePole,
 }
 
+carry!(KickStart {
+    fired, time, turns, push, thump, clack, knock, hit, mesh, stage, lever, gears, casing, soft,
+} stays {});
+
 impl KickStart {
     /// Resets it for a new start. Does not allocate.
     pub(super) fn engage(&mut self, s: &EngineSpec, clock: Clock) {
+        *self = Self::default();
+        self.tune(s, clock);
+    }
+
+    /// Sets its filters.
+    pub(super) fn tune(&mut self, s: &EngineSpec, clock: Clock) {
         let [first, ..] = s.block;
         let pitch = (first / 1300.0).sqrt();
-        *self = Self {
-            lever: Biquad::bandpass(260.0 * pitch, 2.0, clock.sr),
-            casing: Biquad::bandpass(900.0 * pitch, 1.2, clock.sr),
-            gears: Biquad::bandpass(2500.0 * pitch, 1.0, clock.sr),
-            soft: OnePole::new(7000.0, clock.sr),
-            ..Self::default()
-        };
+        self.lever = Biquad::bandpass(260.0 * pitch, 2.0, clock.sr);
+        self.casing = Biquad::bandpass(900.0 * pitch, 1.2, clock.sr);
+        self.gears = Biquad::bandpass(2500.0 * pitch, 1.0, clock.sr);
+        self.soft = OnePole::new(7000.0, clock.sr);
     }
 
     /// Torque at the crank.

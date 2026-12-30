@@ -3,7 +3,8 @@
 use engine_sound::dsp::OnePole;
 use engine_sound::spec::{Kind, PipeSpec};
 use engine_sound::{
-    Calibration, Detail, Direction, Engine, EngineSpec, SpecError, Studio, UnknownCylinder, presets,
+    AutoDriver, Calibration, Detail, DifferentModel, Direction, Engine, EngineSpec, SpecError, Studio,
+    UnknownCylinder, presets,
 };
 
 fn v8() -> EngineSpec {
@@ -167,6 +168,86 @@ fn light_engines_sound_alike() {
             });
         }
     });
+}
+
+/// Between two engines with the same detail, a switch must not change a single bit: nothing is forgotten.
+#[test]
+fn a_switch_carries_everything() {
+    let play = |spec: &EngineSpec, levels: &Calibration, switching: bool| {
+        let make = || Engine::with_detail(spec.clone(), 3, levels, Detail::Full).unwrap();
+        let (mut now, mut other) = (make(), make());
+        let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
+        let mut sound = vec![0.0; 1024 * 1400]; // 15 s: start, blips, gears, braking
+        now.start();
+        for (i, buf) in sound.chunks_mut(1024).enumerate() {
+            driver.drive(&mut now, 512.0 / 48_000.0);
+            if switching && i % 7 == 3 {
+                studio.switch(&mut now, &mut other, buf).unwrap();
+                std::mem::swap(&mut now, &mut other);
+            } else {
+                studio.render(&mut now, buf);
+            }
+        }
+        sound
+    };
+    std::thread::scope(|s| {
+        for spec in presets::all() {
+            s.spawn(move || {
+                let levels = Calibration::measure(&spec).unwrap();
+                let (a, b) = (play(&spec, &levels, false), play(&spec, &levels, true));
+                let first = a.iter().zip(&b).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(first, None, "{}", spec.name);
+            });
+        }
+    });
+}
+
+/// The car goes on as if nothing had happened, back and forth, while it drives. Burns are partly random, so single
+/// switches may differ a little, but there must be no bias.
+#[test]
+fn a_switch_to_light_keeps_driving() {
+    std::thread::scope(|s| {
+        for spec in presets::all() {
+            s.spawn(move || {
+                let levels = Calibration::measure(&spec).unwrap();
+                let make = |detail| Engine::with_detail(spec.clone(), 0, &levels, detail).unwrap();
+                let (mut now, mut other) = (make(Detail::Full), make(Detail::Light));
+                let (mut studio, mut driver) = (Studio::new(), AutoDriver::new());
+                let mut buf = [0.0; 512];
+                let mut drift = Vec::new();
+                now.start();
+                for i in 0..2800 {
+                    driver.drive(&mut now, 256.0 / 48_000.0);
+                    if i % 20 == 19 {
+                        let before = now.telemetry();
+                        studio.switch(&mut now, &mut other, &mut buf).unwrap();
+                        // Both ran for the same 256 frames from the same state.
+                        let (a, b) = (now.telemetry(), other.telemetry());
+                        let light = if i % 40 == 19 { 1.0 } else { -1.0 }; // which of the two is light
+                        drift.push(light * (b.rpm - a.rpm) / spec.redline);
+                        assert!([a.gear, before.gear].contains(&b.gear), "{} at {i}", spec.name);
+                        assert_eq!(a.running, b.running, "{} at {i}", spec.name);
+                        std::mem::swap(&mut now, &mut other);
+                    } else {
+                        studio.render(&mut now, &mut buf);
+                    }
+                    assert!(is_sound(&buf), "{} at {i}", spec.name);
+                }
+                let count = drift.len() as f64;
+                let bias = drift.iter().sum::<f64>() / count;
+                let spread = (drift.iter().map(|x| x * x).sum::<f64>() / count).sqrt();
+                assert!(bias.abs() < 0.0005 && spread < 0.003, "{}: {bias} {spread}", spec.name);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_switch_needs_the_same_model() {
+    let mut v8 = Engine::new(v8(), 0).unwrap();
+    let mut r1 = Engine::new(presets::yamaha_r1(), 0).unwrap();
+    let mut buf = [0.0; 512];
+    assert_eq!(Studio::new().switch(&mut v8, &mut r1, &mut buf), Err(DifferentModel));
 }
 
 #[test]

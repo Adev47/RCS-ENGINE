@@ -51,12 +51,29 @@ fn nothing_allocates_on_the_audio_thread() {
         for spec in presets::all() {
             s.spawn(move || {
                 let levels = Calibration::measure(&spec).unwrap();
-                for detail in [Detail::Full, Detail::Light] {
-                    drive_every_way(Engine::with_detail(spec.clone(), 1, &levels, detail).unwrap());
-                }
+                let make = |detail| Engine::with_detail(spec.clone(), 1, &levels, detail).unwrap();
+                drive_every_way(make(Detail::Full));
+                drive_every_way(make(Detail::Light));
+                switch_every_way(make(Detail::Full), make(Detail::Light));
             });
         }
     });
+}
+
+fn switch_every_way(mut near: Engine, mut far: Engine) {
+    let name = near.spec().name.clone();
+    let mut studio = Studio::new();
+    let mut buf = [0.0_f32; 512];
+    near.start();
+    let calls = allocations(|| {
+        for _ in 0..200 {
+            studio.render(&mut near, &mut buf);
+            let _ = studio.switch(&mut near, &mut far, &mut buf);
+            studio.render(&mut far, &mut buf);
+            let _ = studio.switch(&mut far, &mut near, &mut buf);
+        }
+    });
+    assert_eq!(calls, 0, "{name}");
 }
 
 fn drive_every_way(mut e: Engine) {

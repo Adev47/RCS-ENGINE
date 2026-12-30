@@ -40,6 +40,7 @@
     clippy::todo
 )]
 
+mod carry;
 mod detail;
 pub mod driver;
 pub mod dsp;
@@ -54,7 +55,7 @@ pub use detail::Detail;
 pub use driver::AutoDriver;
 pub use engine::{Calibration, Direction, Engine, ShiftOutcome, Telemetry, UnknownCylinder};
 pub use spec::{EngineSpec, SpecError};
-pub use studio::{Mic, Studio};
+pub use studio::{DifferentModel, Mic, Studio};
 
 /// Output sample rate, Hz. The simulation runs at twice this.
 pub const OUTPUT_RATE: u32 = 48_000;

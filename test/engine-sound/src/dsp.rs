@@ -100,7 +100,7 @@ impl OnePole {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LanePole<const N: usize> {
     pub(crate) a: f64,
-    z: Lanes<N>,
+    pub(crate) z: Lanes<N>,
 }
 
 impl<const N: usize> LanePole<N> {
@@ -158,6 +158,10 @@ impl Biquad {
         Self { b0: b1 / 2.0, b1, b2: b1 / 2.0, a1: -2.0 * c / a0, a2: (1.0 - al) / a0, z1: 0.0, z2: 0.0 }
     }
 
+    pub(crate) fn clear(&mut self) {
+        (self.z1, self.z2) = (0.0, 0.0);
+    }
+
     /// Filters one sample.
     #[inline(always)]
     pub fn run(&mut self, x: f64) -> f64 {
@@ -200,6 +204,19 @@ impl<const N: usize> Delay<N> {
         let need = (max_samples as usize).saturating_add(8);
         let n = need.max(16).next_power_of_two();
         Self { buf: vec![[0.0; N]; n], mask: n - 1, w: 0 }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Rewrites its past: `f` gives the signal a number of samples ago.
+    pub(crate) fn fill(&mut self, f: impl Fn(f64) -> Lanes<N>) {
+        for i in 1..=self.buf.len() {
+            if let Some(slot) = self.buf.get_mut(self.w.wrapping_sub(i) & self.mask) {
+                *slot = f(i as f64).0.map(|x| x as f32);
+            }
+        }
     }
 
     #[inline(always)]

@@ -1,6 +1,7 @@
 //! Turbo, blow-off valve, supercharger and propeller.
 
 use super::Engine;
+use crate::carry::carry;
 use crate::detail::Clock;
 use crate::dsp::OnePole;
 use crate::math::{PI, clamp, min, smooth01};
@@ -25,6 +26,12 @@ pub(super) struct Blower {
     prop_hp: OnePole,
     rush_lp: OnePole,
 }
+
+carry!(Blower {
+    turbo, last_thr, bov_phase, bov_t, bov_amp, ph_turbo, ph_roots, ph_prop, wob, bov_lp, bov_hp, prop_lp, prop_hp, rush_lp
+} stays {
+
+});
 
 impl Blower {
     pub(super) fn new(clock: Clock) -> Self {

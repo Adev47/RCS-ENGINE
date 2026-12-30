@@ -1,5 +1,6 @@
 //! One-dimensional pressure waves running both ways through a pipe, and the gas flow through a valve.
 
+use crate::carry::carry;
 use crate::detail::{Clock, Detail};
 use crate::dsp::{Delay, LanePole};
 use crate::math::{GAM, Lanes, PATM, RGAS, clamp, max, min};
@@ -46,6 +47,12 @@ pub struct Pipe<const N: usize = 1> {
     pub(crate) out_f: Lanes<N>,
     pub(crate) out_b: Lanes<N>,
 }
+
+carry!(Pipe<N> {
+    fwd, bwd, loss_f, loss_b, sh_f, out_f, out_b
+} stays {
+    d, s, z, y, g, steep, catch_up
+});
 
 impl Pipe {
     /// Allocates the delay lines.

@@ -100,6 +100,10 @@ impl Decimator {
         Self { fir, hist: [[0.0; SIGNALS]; 2 * TAPS], pos: 0 }
     }
 
+    fn clear(&mut self) {
+        self.hist.fill([0.0; SIGNALS]);
+    }
+
     fn push(&mut self, x: [f64; SIGNALS]) {
         for at in [self.pos, self.pos + TAPS] {
             if let Some(slot) = self.hist.get_mut(at) {
@@ -107,6 +111,22 @@ impl Decimator {
             }
         }
         self.pos = (self.pos + 1) % TAPS;
+    }
+
+    /// Runs the engine for one frame of sound.
+    #[inline(always)]
+    fn pull(&mut self, e: &mut Engine) -> [f64; SIGNALS] {
+        let decimate = e.clock.steps > 1;
+        let mut now = [0.0; SIGNALS];
+        for _ in 0..e.clock.steps {
+            let x = e.step();
+            let [hl, hr, hi] = e.hiss_delta;
+            now = [x.ex_l, x.ex_r, x.intake, x.mech, e.road, e.wind, hl, hr, hi];
+            if decimate {
+                self.push(now);
+            }
+        }
+        if decimate { self.read() } else { now }
     }
 
     fn read(&self) -> [f64; SIGNALS] {
@@ -145,6 +165,8 @@ pub struct Studio {
     volume: f64,
     level_control: f64,
     decimator: Decimator,
+    /// For the engine that leaves, see [`Studio::switch`].
+    spare: Decimator,
     scene: Space,
     air_path: Space,
     hiss_path: Space,
@@ -158,6 +180,18 @@ pub struct Studio {
     /// Frames since the engine fell asleep.
     quiet: u32,
 }
+
+/// [`Studio::switch`] was given two engines with a different [`EngineSpec`](crate::EngineSpec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DifferentModel;
+
+impl std::fmt::Display for DifferentModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the two engines are different models")
+    }
+}
+
+impl std::error::Error for DifferentModel {}
 
 /// Frames until the echo of an engine that fell asleep is gone, 5 s: the room loses 20% every 0.04 s.
 const TAIL: u32 = 5 * crate::OUTPUT_RATE;
@@ -176,6 +210,7 @@ impl Studio {
             volume: 0.8,
             level_control: 1.0,
             decimator: Decimator::new(),
+            spare: Decimator::new(),
             scene: Space::new(),
             air_path: Space::new(),
             hiss_path: Space::new(),
@@ -223,7 +258,40 @@ impl Studio {
     }
 
     /// Like [`render`](Self::render), with a volume that moves from `from` to `to` over the buffer.
-    pub fn render_faded(&mut self, e: &mut Engine, out: &mut [f32], from: f64, to: f64) {
+    pub fn render_faded(&mut self, engine: &mut Engine, out: &mut [f32], from: f64, to: f64) {
+        self.run(engine, None, out, from, to);
+    }
+
+    /// Like [`render`](Self::render), but hands the car over from one engine to another, for example to one with
+    /// less [`Detail`](crate::Detail) because the car is far away now. Use `to` from the next buffer on.
+    ///
+    /// `to` first takes over everything from `from`: speed, crank angle, gear, pedals, even the pressure waves in
+    /// the pipes. Then the sound fades from one to the other over the buffer, 256 frames or more are best. Both
+    /// run during this one buffer.
+    ///
+    /// Real-time safe. Both engines need the same [`EngineSpec`](crate::EngineSpec), or nothing happens. Build
+    /// them with the same seed and levels too, or the car changes its voice a little.
+    pub fn switch(
+        &mut self,
+        from: &mut Engine,
+        to: &mut Engine,
+        out: &mut [f32],
+    ) -> Result<(), DifferentModel> {
+        if from.spec() != to.spec() {
+            return Err(DifferentModel);
+        }
+        to.continue_from(from);
+        std::mem::swap(&mut self.decimator, &mut self.spare);
+        if to.clock.steps == from.clock.steps {
+            self.decimator.clone_from(&self.spare);
+        } else {
+            self.decimator.clear();
+        }
+        self.run(to, Some(from), out, 1.0, 1.0);
+        Ok(())
+    }
+
+    fn run(&mut self, e: &mut Engine, mut leaving: Option<&mut Engine>, out: &mut [f32], from: f64, to: f64) {
         let mic = self.mic;
         let vol = self.volume;
         let power = -0.55 * self.level_control;
@@ -234,17 +302,18 @@ impl Studio {
         };
         let stereo_wind = !e.spec().plain && !e.spec().propeller && !e.spec().flap;
         e.in_cabin = mic == Mic::Cabin;
+        if let Some(leaving) = &mut leaving {
+            leaving.in_cabin = e.in_cabin;
+        }
         let (frames, _) = out.as_chunks_mut::<2>();
         let count = frames.len() as f64;
-        let decimate = e.clock.steps > 1;
         for (n, frame) in frames.iter_mut().enumerate() {
-            let mut now = [0.0; SIGNALS];
-            for _ in 0..e.clock.steps {
-                let x = e.step();
-                let [hl, hr, hi] = e.hiss_delta;
-                now = [x.ex_l, x.ex_r, x.intake, x.mech, e.road, e.wind, hl, hr, hi];
-                if decimate {
-                    self.decimator.push(now);
+            let mut now = self.decimator.pull(e);
+            if let Some(leaving) = &mut leaving {
+                let old = self.spare.pull(leaving);
+                let share = (n + 1) as f64 / count;
+                for (x, old) in now.iter_mut().zip(old) {
+                    *x = old + (*x - old) * share;
                 }
             }
             self.quiet = if e.asleep() { self.quiet.saturating_add(1) } else { 0 };
@@ -252,8 +321,7 @@ impl Studio {
                 *frame = [0.0; 2];
                 continue;
             }
-            let [ex_l, ex_r, intake, mech, road, wind, hiss_l, hiss_r, hiss_in] =
-                if decimate { self.decimator.read() } else { now };
+            let [ex_l, ex_r, intake, mech, road, wind, hiss_l, hiss_r, hiss_in] = now;
 
             let Body { wall: [wall_l, wall_r], ex_lp: [lp_l, lp_r], in_lp } = &mut self.body;
             let (l, r, wet) = match mic {

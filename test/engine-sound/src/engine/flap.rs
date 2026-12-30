@@ -2,6 +2,7 @@
 //! pitch comes from its tension, which is never steady.
 
 use super::Engine;
+use crate::carry::carry;
 use crate::detail::Clock;
 use crate::dsp::{Biquad, OnePole};
 use crate::math::{PI, clamp, max, min};
@@ -21,6 +22,12 @@ pub(super) struct Flap {
     wet: OnePole,
     cheeks: Biquad,
 }
+
+carry!(Flap {
+    push, gut, tank, x, v, flow_was, leak, grip, sway, soft, wet, cheeks
+} stays {
+
+});
 
 impl Flap {
     pub(super) fn new(clock: Clock) -> Self {

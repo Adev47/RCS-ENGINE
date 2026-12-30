@@ -1,5 +1,6 @@
 //! The geared starter motor.
 
+use crate::carry::carry;
 use crate::detail::Clock;
 use crate::dsp::{Biquad, OnePole, Rng};
 use crate::math::{PI, clamp, max, min, smooth01};
@@ -16,6 +17,12 @@ struct Teeth {
     depth: f64,
     pace: f64,
 }
+
+carry!(Teeth {
+    phase, depth, pace
+} stays {
+
+});
 
 impl Default for Teeth {
     fn default() -> Self {
@@ -91,6 +98,10 @@ pub(super) struct ReductionDrive {
     fly: Teeth,
     reduction: Teeth,
 }
+
+carry!(ReductionDrive {
+    ring, ratio, size, initial_cold, time, turns, w, current, load, twist, impact, force, overrun, release, tap, coast_gain, powered, active, bike, sprag, diesel, clatter, chunk, rap, knock, blow, song, wander, stress, settle, worn, cylinder_load, compact, heavy, fly, reduction, rod, air_lp, block, bell, cover, mount, head, shell, low, high, air_hp,
+} stays {});
 
 impl Default for ReductionDrive {
     fn default() -> Self {
@@ -174,7 +185,6 @@ impl ReductionDrive {
         size *= 1.0 + 0.35 * compact;
         ratio *= 1.0 - 0.38 * clatter;
         size *= 1.0 + 1.2 * clatter;
-        let pitch = clamp((0.2 / s.inertia).powf(0.42) * (s.block[0] / 850.0).sqrt(), 0.6, 1.4);
         let sprag = s.sprag_start;
         *self = Self {
             ring,
@@ -182,27 +192,34 @@ impl ReductionDrive {
             size,
             initial_cold: cold,
             worn: clamp((s.litres - 3.0) / 1.5, 0.0, 1.0),
-            low: Biquad::lowpass(3500.0, 0.6, clock.sr),
-            high: OnePole::new(400.0, clock.sr),
             cylinder_load: each * 2.0 * s.compression / 8.8,
             compact,
             heavy: clamp((s.litres - 3.0) / 3.0, 0.0, 1.0),
             bike: s.mass < 450.0, // a bike's sits in oil inside the engine case
             clatter,
-            rod: Biquad::bandpass(1530.0, 40.0, clock.sr),
-            air_hp: OnePole::new(1100.0, clock.sr),
-            air_lp: Biquad::lowpass(6000.0, 0.7, clock.sr),
-            shell: Biquad::bandpass(330.0 * pitch, 4.0, clock.sr),
-            mount: Biquad::bandpass(480.0 * pitch, 5.0, clock.sr),
-            head: Biquad::bandpass(1500.0 * pitch, 2.0, clock.sr),
             sprag,
             diesel: s.diesel,
-            block: Biquad::bandpass(550.0 * pitch, 9.0, clock.sr),
-            bell: Biquad::bandpass(1110.0 * pitch, if sprag { 5.0 } else { 8.0 }, clock.sr),
-            cover: Biquad::bandpass((if sprag { 2100.0 } else { 2600.0 }) * pitch, 3.0, clock.sr),
             active: true,
             ..Self::default()
         };
+        self.tune(s, clock);
+    }
+
+    /// Sets its filters.
+    pub(super) fn tune(&mut self, s: &EngineSpec, clock: Clock) {
+        let pitch = clamp((0.2 / s.inertia).powf(0.42) * (s.block[0] / 850.0).sqrt(), 0.6, 1.4);
+        let sprag = s.sprag_start;
+        self.low = Biquad::lowpass(3500.0, 0.6, clock.sr);
+        self.high = OnePole::new(400.0, clock.sr);
+        self.rod = Biquad::bandpass(1530.0, 40.0, clock.sr);
+        self.air_hp = OnePole::new(1100.0, clock.sr);
+        self.air_lp = Biquad::lowpass(6000.0, 0.7, clock.sr);
+        self.shell = Biquad::bandpass(330.0 * pitch, 4.0, clock.sr);
+        self.mount = Biquad::bandpass(480.0 * pitch, 5.0, clock.sr);
+        self.head = Biquad::bandpass(1500.0 * pitch, 2.0, clock.sr);
+        self.block = Biquad::bandpass(550.0 * pitch, 9.0, clock.sr);
+        self.bell = Biquad::bandpass(1110.0 * pitch, if sprag { 5.0 } else { 8.0 }, clock.sr);
+        self.cover = Biquad::bandpass((if sprag { 2100.0 } else { 2600.0 }) * pitch, 3.0, clock.sr);
     }
 
     /// Its last sounds are over.
