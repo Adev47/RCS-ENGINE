@@ -16,8 +16,15 @@ All 34 engines of the original are here, under their original names: four-stroke
 turbos, superchargers, propellers and the Fart Engine. Their sound is the original's, bit for bit. The terminal
 dashboard, keyboard, gamepad and live audio output are not part of the port.
 
-On an i7-13700KF, one running engine takes 3 to 19 % of a core, depending on the model (the Muscle V8: 10 %), and
-less than 1 % when it is switched off. `cargo run --release -p engine-sound --example cost` measures yours.
+On an i7-13700KF, one running engine takes 3 to 13 % of a core, depending on the model (the Muscle V8: 7 %), and
+less than 1 % when it is switched off. Eight different cars on one thread take 66 % of the time a buffer lasts on
+average, and 82 % at worst. Engines share nothing, so more cars can go on more threads. To measure yours:
+
+```shell
+cargo run --release -p engine-sound --example cost               # every engine
+cargo run --release -p engine-sound --example traffic            # many cars at once
+cargo run --release -p engine-sound --example traffic -- 20 3    # 20 cars on 3 threads
+```
 
 ### Use it
 
