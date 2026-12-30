@@ -1,0 +1,7 @@
+/target/
+/local/
+*.wav
+*.f32
+*.exe
+*.obj
+*.pdb
