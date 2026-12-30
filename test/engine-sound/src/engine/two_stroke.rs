@@ -32,7 +32,8 @@ impl Engine {
         if self.spec.reduction_start && c.burning && c.xb > 0.0 {
             self.boot.fired = true;
         }
-        self.exhaust_flow(c, self.a_ex * 2.3 * self.opening(a, self.spec.evo, 360.0 - self.spec.evo));
+        self.open_exhaust(c, self.a_ex * 2.3 * self.opening(a, self.spec.evo, 360.0 - self.spec.evo));
+        self.exhaust_flow(c);
 
         // transfer ports: crankcase -> cylinder
         let transfer = self.a_in * 1.9 * self.opening(a, self.spec.ivo, 360.0 - self.spec.ivo);
@@ -43,9 +44,9 @@ impl Engine {
             c.pcc += GAM * RGAS * 330.0 * md * DT / vcc;
         }
         // reed valve: intake -> crankcase, one way only
-        c.runner.arrive(1.0, 1.0);
+        c.runner.arrive_cool();
         let mut up = 0.0;
-        let pp = PATM + 2.0 * c.runner.out_b;
+        let pp = PATM + 2.0 * c.runner.out_near();
         if pp > c.pcc {
             let md;
             let crankcase = Volume { p: c.pcc, t: 330.0, v: vcc };

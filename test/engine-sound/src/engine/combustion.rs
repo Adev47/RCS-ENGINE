@@ -1,7 +1,7 @@
 //! What happens inside the cylinders.
 
 use super::{Cylinder, Engine, Sums};
-use crate::math::{DT, GAM, PATM, PI, RGAS, clamp, max, min, smooth01};
+use crate::math::{DT, GAM, Lanes, PATM, PI, RGAS, clamp, max, min, smooth01};
 use crate::pipe::{Volume, valve_flow};
 use crate::spec::Kind;
 
@@ -184,54 +184,73 @@ impl Engine {
         c.v = vn;
     }
 
-    pub(super) fn exhaust_flow(&mut self, c: &mut Cylinder, area: f64) {
+    /// Opens the exhaust by `area` and draws the noise of its jet. [`Engine::exhaust_flow`] does the rest.
+    pub(super) fn open_exhaust(&mut self, c: &mut Cylinder, area: f64) {
+        c.ex_area = area;
+        if area > 1e-9 {
+            c.jet = self.rng.bi();
+        }
+    }
+
+    pub(super) fn exhaust_flow(&mut self, c: &mut Cylinder) {
+        let area = c.ex_area;
         if area <= 1e-9 {
             c.ux = 0.0;
             return;
         }
         let shape = self.shape_hiss();
         let Some(h) = self.headers.get_mut(c.header) else { return };
-        let pp = PATM + 2.0 * h.pipe.out_b + h.pipe.z * (h.u_last - c.ux);
+        let pp = PATM + 2.0 * h.pipe.out_near() + h.pipe.z * (h.u_last - c.ux);
         let (md, dry) = valve_flow(c.gas(), pp, 850.0, h.pipe.z, area);
         c.move_mass(md, 850.0, 0.0, self.spec.kind == Kind::TwoStroke);
-        let up = dry * (1.0 + 0.04 * self.rush * self.spec.ex_noise * self.rng.bi()); // turbulent jet at the valve
-        if shape && let Some(hiss) = self.hiss_headers.get_mut(c.header) {
+        let up = dry * (1.0 + 0.04 * self.rush * self.spec.ex_noise * c.jet); // turbulent jet at the valve
+        let Lanes([sound, hiss]) = &mut h.u;
+        if shape {
             let burst = smooth01((c.p - pp) / PATM); // keep more of the first rush
-            hiss.u += 0.32 * self.hiss_depth * (1.0 - 0.36 * burst) * (up - dry);
+            *hiss += 0.32 * self.hiss_depth * (1.0 - 0.36 * burst) * (up - dry);
         }
         c.ux = up;
-        h.u += up;
+        *sound += up;
         self.ex_flow += max(0.0, md) * DT * 6.0;
     }
 
-    pub(super) fn step_four_stroke(&mut self, c: &mut Cylinder, d_theta: f64, sums: &mut Sums) {
-        let mut sh = self.theta_deg - c.s.fire_deg;
-        if sh < 0.0 {
-            sh += self.cycle;
+    /// All cylinders of a four-stroke or rotary. Three passes, so that the processor can work on several cylinders
+    /// at once: they do not depend on each other within a step. The first pass makes every random draw, in the
+    /// original's order.
+    pub(super) fn step_four_strokes(&mut self, cyls: &mut [Cylinder], d_theta: f64, sums: &mut Sums) {
+        for c in &mut *cyls {
+            let mut sh = self.theta_deg - c.s.fire_deg;
+            if sh < 0.0 {
+                sh += self.cycle;
+            }
+            let a = sh * self.norm; // 0..720, 0 = firing top dead centre
+            let ph = if a > 360.0 { a - 720.0 } else { a };
+            if c.last_ph < -75.0 && ph >= -75.0 {
+                self.arm_combustion(c);
+            }
+            if self.spec.pump_injector {
+                self.injector_knock(c, ph);
+            }
+            self.valve_ticks(c, a);
+            c.last_ph = ph;
+            c.next_v = self.volume(a);
+            self.open_exhaust(c, self.a_ex * self.opening(a, self.spec.evo, self.spec.evc));
+            c.in_area = self.a_in * self.opening(a, self.spec.ivo, self.spec.ivc);
         }
-        let a = sh * self.norm; // 0..720, 0 = firing top dead centre
-        let ph = if a > 360.0 { a - 720.0 } else { a };
-        if c.last_ph < -75.0 && ph >= -75.0 {
-            self.arm_combustion(c);
+        for c in &mut *cyls {
+            self.compress(c, c.next_v, c.last_ph, d_theta, PATM, sums);
         }
-        if self.spec.pump_injector {
-            self.injector_knock(c, ph);
+        for c in cyls {
+            self.exhaust_flow(c);
+            c.runner.arrive_cool();
+            let mut up = 0.0;
+            if c.in_area > 1e-9 {
+                let pp = PATM + 2.0 * c.runner.out_near();
+                let md;
+                (md, up) = valve_flow(c.gas(), pp, 315.0, c.runner.z, c.in_area);
+                c.intake_mass(md, false);
+            }
+            self.finish_runner(c, up, sums);
         }
-        self.valve_ticks(c, a);
-        c.last_ph = ph;
-
-        self.compress(c, self.volume(a), ph, d_theta, PATM, sums);
-        self.exhaust_flow(c, self.a_ex * self.opening(a, self.spec.evo, self.spec.evc));
-
-        c.runner.arrive(1.0, 1.0);
-        let mut up = 0.0;
-        let intake_area = self.a_in * self.opening(a, self.spec.ivo, self.spec.ivc);
-        if intake_area > 1e-9 {
-            let pp = PATM + 2.0 * c.runner.out_b;
-            let md;
-            (md, up) = valve_flow(c.gas(), pp, 315.0, c.runner.z, intake_area);
-            c.intake_mass(md, false);
-        }
-        self.finish_runner(c, up, sums);
     }
 }

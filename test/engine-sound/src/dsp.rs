@@ -1,6 +1,6 @@
 //! Noise, filters and delay lines.
 
-use crate::math::{PI, lp_coef};
+use crate::math::{Lanes, PI, lp_coef};
 
 /// xorshift32 noise, the same sequence as the original.
 #[derive(Clone, Debug)]
@@ -89,6 +89,30 @@ impl OnePole {
     }
 }
 
+/// The same [`OnePole`] for several signals.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LanePole<const N: usize> {
+    pub(crate) a: f64,
+    z: Lanes<N>,
+}
+
+impl<const N: usize> LanePole<N> {
+    pub(crate) fn new(fc: f64, sr: f64) -> Self {
+        Self { a: lp_coef(fc, sr), z: Lanes::default() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lp(&mut self, x: Lanes<N>) -> Lanes<N> {
+        self.z += (x - self.z) * self.a;
+        self.z
+    }
+
+    #[inline(always)]
+    pub(crate) fn hp(&mut self, x: Lanes<N>) -> Lanes<N> {
+        x - self.lp(x)
+    }
+}
+
 /// Second-order filter. The default one passes everything.
 #[derive(Clone, Debug)]
 pub struct Biquad {
@@ -137,10 +161,10 @@ impl Biquad {
     }
 }
 
-/// Delay line with fractional reads. Stores `f32`, like the original.
+/// Delay line with fractional reads, for `N` signals. Stores `f32`, like the original.
 #[derive(Clone, Debug, Default)]
-pub struct Delay {
-    buf: Vec<f32>,
+pub struct Delay<const N: usize = 1> {
+    buf: Vec<[f32; N]>,
     mask: usize,
     w: usize,
 }
@@ -148,23 +172,39 @@ pub struct Delay {
 impl Delay {
     /// Room for delays up to `max_samples`. Allocates.
     pub fn new(max_samples: f64) -> Self {
-        let need = (max_samples as usize).saturating_add(8);
-        let n = need.max(16).next_power_of_two();
-        Self { buf: vec![0.0; n], mask: n - 1, w: 0 }
+        Self::with_lanes(max_samples)
     }
 
     /// Stores one sample.
     #[inline(always)]
     pub fn write(&mut self, x: f64) {
-        if let Some(slot) = self.buf.get_mut(self.w & self.mask) {
-            *slot = x as f32;
-        }
-        self.w = self.w.wrapping_add(1);
+        self.write_lanes(Lanes([x]));
     }
 
     /// The signal `d` samples ago, `d` >= 1.
     #[inline(always)]
     pub fn read(&self, d: f64) -> f64 {
+        self.read_lanes(d).main()
+    }
+}
+
+impl<const N: usize> Delay<N> {
+    pub(crate) fn with_lanes(max_samples: f64) -> Self {
+        let need = (max_samples as usize).saturating_add(8);
+        let n = need.max(16).next_power_of_two();
+        Self { buf: vec![[0.0; N]; n], mask: n - 1, w: 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_lanes(&mut self, x: Lanes<N>) {
+        if let Some(slot) = self.buf.get_mut(self.w & self.mask) {
+            *slot = x.0.map(|x| x as f32);
+        }
+        self.w = self.w.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_lanes(&self, d: f64) -> Lanes<N> {
         let i = d as usize;
         let f = d - i as f64;
         let at = self.w.wrapping_sub(i);
@@ -172,7 +212,7 @@ impl Delay {
     }
 
     #[inline(always)]
-    fn at(&self, i: usize) -> f64 {
-        self.buf.get(i & self.mask).map_or(0.0, |x| f64::from(*x))
+    fn at(&self, i: usize) -> Lanes<N> {
+        self.buf.get(i & self.mask).map_or(Lanes([0.0; N]), |x| Lanes(x.map(f64::from)))
     }
 }

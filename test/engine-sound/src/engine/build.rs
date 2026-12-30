@@ -7,7 +7,7 @@ use super::flap::Flap;
 use super::starter::ReductionDrive;
 use super::two_stroke::KickStart;
 use super::{Bank, Cylinder, Engine, Header, Pulse};
-use crate::dsp::{Biquad, Delay, OnePole, Rng};
+use crate::dsp::{Biquad, Delay, LanePole, OnePole, Rng};
 use crate::math::{DT, PATM, PI, RGAS, SR, clamp, lp_coef, max};
 use crate::pipe::{Pipe, PipeShape};
 use crate::spec::{EngineSpec, Kind, SpecError};
@@ -139,7 +139,7 @@ impl Engine {
             });
             let header = s.header.unwrap_or(headers.len());
             if header >= headers.len() {
-                let pipe = Pipe::new(PipeShape {
+                let pipe = Pipe::with_lanes(PipeShape {
                     len: s.header_len * (1.0 + 0.004 * rng.bi()),
                     area: header_area,
                     c: c_ex * 1.06,
@@ -172,6 +172,10 @@ impl Engine {
                 fires: true,
                 ux: 0.0,
                 trim,
+                next_v: 0.0,
+                ex_area: 0.0,
+                in_area: 0.0,
+                jet: 0.0,
                 pcc: PATM,
                 last_ph: 0.0,
                 runner,
@@ -185,7 +189,7 @@ impl Engine {
                 .exhaust
                 .iter()
                 .map(|p| {
-                    Pipe::new(PipeShape {
+                    Pipe::with_lanes(PipeShape {
                         // small left/right length differences keep the two tips from sounding cloned
                         len: p.len * (1.0 + 0.035 * b / max(1.0, nb as f64)),
                         area: PI * p.dia * p.dia / 4.0,
@@ -197,16 +201,16 @@ impl Engine {
                     })
                 })
                 .collect();
-            bk.tip = OnePole::new(clamp(0.18 * c_ex / tip_radius, 800.0, 9000.0), SR);
-            bk.edge = OnePole::new(1400.0, SR);
+            bk.tip = LanePole::new(clamp(0.18 * c_ex / tip_radius, 800.0, 9000.0), SR);
+            bk.edge = LanePole::new(1400.0, SR);
             bk.skip_hp = OnePole::new(750.0, SR);
             bk.skip = Biquad::bandpass(750.0, 1.5, SR);
             bk.n2 = OnePole::new(260.0, SR);
-            bk.air = OnePole::new(spec.air_hz, SR);
+            bk.air = LanePole::new(spec.air_hz, SR);
             bk.pop_tau = 0.002;
             if spec.stack_spacing > 0.0 {
                 bk.flight = 1.0 + b * spec.stack_spacing * SR / 343.0;
-                bk.path = Delay::new(bk.flight);
+                bk.path = Delay::with_lanes(bk.flight);
             }
             let pan = if nb == 1 { 0.0 } else { (2.0 * b / (nb - 1) as f64 - 1.0) * 0.55 };
             bk.pan_l = ((pan + 1.0) * PI / 4.0).cos();
@@ -225,8 +229,6 @@ impl Engine {
         let duct_tip = OnePole::new(clamp(0.18 * c_in / (a_thr * 1.7 / PI).sqrt(), 500.0, 6000.0), SR);
         let plain = spec.flap || spec.plain;
         let inlet_delay = if plain { Delay::default() } else { Delay::new(duct.d * 2.0) };
-        let (hiss_headers, hiss_banks) =
-            if plain { (Vec::new(), Vec::new()) } else { (headers.clone(), banks.clone()) };
         if !plain {
             for b in &mut banks {
                 b.distance = b.pipes.iter().fold(0.0, |sum, p| sum + p.d);
@@ -256,13 +258,11 @@ impl Engine {
             banks,
             quiet_duct: duct.clone(),
             quiet_tip: duct_tip.clone(),
-            hiss_loss: duct.loss_f.clone(),
+            hiss_loss: OnePole { a: duct.loss_f.a, z: 0.0 },
             hiss_tip: duct_tip.clone(),
             duct,
             duct_tip,
             in_noise: OnePole::default(),
-            hiss_headers,
-            hiss_banks,
             inlet_delay,
             inlet_pulse: Pulse::default(),
             suction: 0.0,

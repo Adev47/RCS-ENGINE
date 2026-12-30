@@ -15,8 +15,8 @@ mod mechanical;
 mod starter;
 mod two_stroke;
 
-use crate::dsp::{Biquad, Delay, OnePole, Rng};
-use crate::math::{DT, PATM, PI, clamp, max, smooth01};
+use crate::dsp::{Biquad, Delay, LanePole, OnePole, Rng};
+use crate::math::{DT, Lanes, PATM, PI, clamp, max, smooth01};
 use crate::pipe::Pipe;
 use crate::spec::{CylSpec, EngineSpec, Kind, SpecError};
 use airflow::Airflow;
@@ -131,6 +131,11 @@ struct Cylinder {
     fires: bool,
     /// Last exhaust flow.
     ux: f64,
+    /// Worked out at the beginning of a step: volume at its end, open valve areas, noise of the exhaust jet.
+    next_v: f64,
+    ex_area: f64,
+    in_area: f64,
+    jet: f64,
     /// Each cylinder is a little different.
     trim: f64,
     /// Crankcase pressure of a two-stroke.
@@ -139,10 +144,12 @@ struct Cylinder {
     runner: Pipe,
 }
 
+/// Its waves have two lanes: the sound, and the hiss to subtract from it, which never reaches the cylinders.
 #[derive(Clone, Debug, Default)]
 struct Header {
-    pipe: Pipe,
-    u: f64,
+    pipe: Pipe<2>,
+    u: Lanes<2>,
+    /// Sound only.
     u_last: f64,
 }
 
@@ -167,16 +174,17 @@ impl Pulse {
     }
 }
 
+/// The exhaust behind the headers, with the same two lanes.
 #[derive(Clone, Debug, Default)]
 struct Bank {
-    pipes: Vec<Pipe>,
+    pipes: Vec<Pipe<2>>,
     /// Its headers.
     heads: Vec<usize>,
-    tip: OnePole,
-    edge: OnePole,
+    tip: LanePole<2>,
+    edge: LanePole<2>,
     n1: OnePole,
     n2: OnePole,
-    air: OnePole,
+    air: LanePole<2>,
     skip_hp: OnePole,
     dull: OnePole,
     skip: Biquad,
@@ -189,11 +197,11 @@ struct Bank {
     pop_tau: f64,
     pan_l: f64,
     pan_r: f64,
-    pj: f64,
-    f_in: f64,
+    pj: Lanes<2>,
+    f_in: Lanes<2>,
     pulse: Pulse,
     travel: Delay,
-    path: Delay,
+    path: Delay<2>,
     flight: f64,
     swirl: OnePole,
     distance: f64,
@@ -225,9 +233,7 @@ pub struct Engine {
     duct_tip: OnePole,
     in_noise: OnePole,
 
-    // These pipes carry sound only. The original pressures still drive the cylinders.
-    hiss_headers: Vec<Header>,
-    hiss_banks: Vec<Bank>,
+    // The duct without its hiss. Its pressure does not drive the cylinders.
     quiet_duct: Pipe,
     quiet_tip: OnePole,
     hiss_loss: OnePole,
@@ -646,7 +652,7 @@ impl Engine {
             1.0 - (1.0 - self.spec.top_rasp) * smooth01((self.rpm() / self.spec.redline - 0.86) / 0.08);
         for h in &mut self.headers {
             h.pipe.arrive(gas_speed, rasp);
-            h.u = 0.0;
+            h.u = Lanes::default();
         }
         for b in &mut self.banks {
             for p in &mut b.pipes {
@@ -654,18 +660,18 @@ impl Engine {
             }
         }
         if self.shape_hiss() {
-            self.advance_hiss(gas_speed);
+            self.advance_hiss();
         }
 
         let mut sums = Sums::default();
         // Taken out so that the cylinders can use the rest of the engine. This moves a pointer, nothing more.
         let mut cyls = std::mem::take(&mut self.cyls);
-        for c in &mut cyls {
-            if self.is(Kind::TwoStroke) {
+        if self.is(Kind::TwoStroke) {
+            for c in &mut cyls {
                 self.step_two_stroke(c, d_theta, &mut sums);
-            } else {
-                self.step_four_stroke(c, d_theta, &mut sums);
             }
+        } else {
+            self.step_four_strokes(&mut cyls, d_theta, &mut sums);
         }
         self.cyls = cyls;
 
@@ -827,7 +833,7 @@ impl Engine {
             * (if closing { self.growl } else { 1.0 - smooth01((t - 2.0) / 3.0) })
             * (1.0 - smooth01(self.thr_lp / 0.25) * (1.0 - self.spec.bypass_rev));
         for b in &mut self.banks {
-            let first = b.pipes.first().map_or(0.0, |p| p.out_f);
+            let first = b.pipes.first().map_or(0.0, Pipe::out_far);
             let mut x = open * b.skip.run(b.skip_hp.hp(first));
             if closing {
                 // the bright part goes first

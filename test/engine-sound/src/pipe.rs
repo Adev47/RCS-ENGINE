@@ -1,7 +1,7 @@
 //! One-dimensional pressure waves running both ways through a pipe, and the gas flow through a valve.
 
-use crate::dsp::{Delay, OnePole};
-use crate::math::{DT, GAM, PATM, RGAS, SR, clamp, max, min};
+use crate::dsp::{Delay, LanePole};
+use crate::math::{DT, GAM, Lanes, PATM, RGAS, SR, clamp, max, min};
 
 /// What a [`Pipe`] is made of.
 #[derive(Clone, Copy, Debug)]
@@ -22,15 +22,15 @@ pub struct PipeShape {
     pub steep: f64,
 }
 
-/// Pressure waves running in both directions.
+/// Pressure waves running in both directions. With `N` = 2, a second signal travels along with the first.
 #[derive(Clone, Debug, Default)]
-pub struct Pipe {
+pub struct Pipe<const N: usize = 1> {
     /// Runs away from the engine.
-    fwd: Delay,
+    fwd: Delay<N>,
     /// Runs back to it.
-    bwd: Delay,
-    pub(crate) loss_f: OnePole,
-    loss_b: OnePole,
+    bwd: Delay<N>,
+    pub(crate) loss_f: LanePole<N>,
+    loss_b: LanePole<N>,
     /// Travel time in samples.
     pub(crate) d: f64,
     /// Area, impedance and admittance.
@@ -39,22 +39,34 @@ pub struct Pipe {
     pub(crate) y: f64,
     pub(crate) g: f64,
     steep: f64,
-    pub(crate) sh_f: f64,
-    pub(crate) out_f: f64,
-    pub(crate) out_b: f64,
+    sh_f: f64,
+    pub(crate) out_f: Lanes<N>,
+    pub(crate) out_b: Lanes<N>,
 }
 
 impl Pipe {
     /// Allocates the delay lines.
     pub fn new(shape: PipeShape) -> Self {
+        Self::with_lanes(shape)
+    }
+
+    /// Sends pressure in at the engine end and at the far end.
+    #[inline(always)]
+    pub fn send(&mut self, near: f64, far: f64) {
+        self.send_lanes(Lanes([near]), Lanes([far]));
+    }
+}
+
+impl<const N: usize> Pipe<N> {
+    pub(crate) fn with_lanes(shape: PipeShape) -> Self {
         let PipeShape { len, area, c, rho, loss_hz, gain, steep } = shape;
         let z = rho * c / area;
         let d = max(3.0, len / c * SR);
         Self {
-            fwd: Delay::new(d * 1.5 + 8.0),
-            bwd: Delay::new(d * 1.5 + 8.0),
-            loss_f: OnePole::new(loss_hz, SR),
-            loss_b: OnePole::new(loss_hz, SR),
+            fwd: Delay::with_lanes(d * 1.5 + 8.0),
+            bwd: Delay::with_lanes(d * 1.5 + 8.0),
+            loss_f: LanePole::new(loss_hz, SR),
+            loss_b: LanePole::new(loss_hz, SR),
             d,
             s: area,
             z,
@@ -62,19 +74,21 @@ impl Pipe {
             g: gain,
             steep,
             sh_f: 0.0,
-            out_f: 0.0,
-            out_b: 0.0,
+            out_f: Lanes::default(),
+            out_b: Lanes::default(),
         }
     }
 
     /// Pressure arriving at the far end.
+    #[inline(always)]
     pub fn out_far(&self) -> f64 {
-        self.out_f
+        self.out_f.main()
     }
 
     /// Pressure arriving at the engine end.
+    #[inline(always)]
     pub fn out_near(&self) -> f64 {
-        self.out_b
+        self.out_b.main()
     }
 
     /// How far the forward wave is steepened right now.
@@ -86,23 +100,28 @@ impl Pipe {
     #[inline(always)]
     pub fn arrive(&mut self, speed: f64, rasp: f64) {
         // Finite-amplitude waves: crests catch up with troughs and form shock fronts.
-        let k = clamp(self.out_f * 8.9e-6 * self.steep * rasp, -0.14, 0.14);
+        let k = clamp(self.out_far() * 8.9e-6 * self.steep * rasp, -0.14, 0.14);
         self.sh_f += 0.25 * (k - self.sh_f);
         self.receive(speed, self.sh_f);
     }
 
+    /// The same for cool gas in a pipe that does not steepen its waves.
     #[inline(always)]
-    pub(crate) fn receive(&mut self, speed: f64, shift: f64) {
-        let d = self.d / speed;
-        self.out_f = self.loss_f.lp(self.fwd.read(max(1.0, d * (1.0 - shift)))) * self.g;
-        self.out_b = self.loss_b.lp(self.bwd.read(max(1.0, d))) * self.g;
+    pub(crate) fn arrive_cool(&mut self) {
+        self.receive(1.0, 0.0);
     }
 
-    /// Sends pressure in at the engine end and at the far end.
     #[inline(always)]
-    pub fn send(&mut self, near: f64, far: f64) {
-        self.fwd.write(near);
-        self.bwd.write(far);
+    fn receive(&mut self, speed: f64, shift: f64) {
+        let d = self.d / speed;
+        self.out_f = self.loss_f.lp(self.fwd.read_lanes(max(1.0, d * (1.0 - shift)))) * self.g;
+        self.out_b = self.loss_b.lp(self.bwd.read_lanes(max(1.0, d))) * self.g;
+    }
+
+    #[inline(always)]
+    pub(crate) fn send_lanes(&mut self, near: Lanes<N>, far: Lanes<N>) {
+        self.fwd.write_lanes(near);
+        self.bwd.write_lanes(far);
     }
 }
 

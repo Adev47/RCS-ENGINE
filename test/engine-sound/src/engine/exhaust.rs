@@ -1,7 +1,7 @@
 //! Collectors, mufflers, tailpipes, their hiss, and the pops.
 
 use super::{Bank, Engine, Header};
-use crate::math::{DT, clamp, max, min, smooth01};
+use crate::math::{DT, Lanes, clamp, max, min, smooth01};
 use crate::spec::Kind;
 
 /// How the tailpipes sound in this step.
@@ -17,7 +17,7 @@ struct Tone {
 }
 
 impl Engine {
-    pub(super) fn advance_hiss(&mut self, speed: f64) {
+    pub(super) fn advance_hiss(&mut self) {
         self.suction = 0.0;
         self.hiss_depth += (0.32 + 0.68 * smooth01(self.thr / 0.18) - self.hiss_depth) * DT * 20.0;
         let coast = self.want < 0.02 && self.rpm() > 1.45 * self.spec.idle;
@@ -29,17 +29,6 @@ impl Engine {
             && !self.overrun
             && self.coasting == 0.0;
         self.hiss_blend = clamp(self.hiss_blend + DT * if active { 15.0 } else { -200.0 }, 0.0, 1.0);
-
-        // The noise travels at the speed of the original pressure waves.
-        for (hiss, h) in self.hiss_headers.iter_mut().zip(&self.headers) {
-            hiss.pipe.receive(speed, h.pipe.sh_f);
-            hiss.u = 0.0;
-        }
-        for (hiss, b) in self.hiss_banks.iter_mut().zip(&self.banks) {
-            for (hp, p) in hiss.pipes.iter_mut().zip(&b.pipes) {
-                hp.receive(speed, p.sh_f);
-            }
-        }
     }
 
     /// Returns what the microphones at the left and right tailpipe hear.
@@ -104,65 +93,54 @@ impl Engine {
         // Taken out so that the banks can use the rest of the engine. No allocation, only pointers move.
         let mut headers = std::mem::take(&mut self.headers);
         let mut banks = std::mem::take(&mut self.banks);
-        let heard = self.propagate(&mut headers, &mut banks, tone, false);
+        let (Lanes([left, hiss_l]), Lanes([right, hiss_r])) = self.propagate(&mut headers, &mut banks, tone);
         self.headers = headers;
         self.banks = banks;
         if self.shape_hiss() {
-            let mut headers = std::mem::take(&mut self.hiss_headers);
-            let mut banks = std::mem::take(&mut self.hiss_banks);
-            let hiss = self.propagate(&mut headers, &mut banks, tone, true);
-            self.hiss_headers = headers;
-            self.hiss_banks = banks;
             let [l, r, _] = &mut self.hiss_delta;
-            (*l, *r) = hiss;
+            (*l, *r) = (hiss_l, hiss_r);
         }
-        heard
+        (left, right)
     }
 
-    /// Runs the junctions and reflections, the same for the exhaust and for the noise to subtract.
-    fn propagate(
-        &mut self,
-        heads: &mut [Header],
-        outlets: &mut [Bank],
-        tone: Tone,
-        noise_only: bool,
-    ) -> (f64, f64) {
+    /// Runs the junctions and reflections. Left and right, for the sound and for the hiss to subtract.
+    fn propagate(&mut self, headers: &mut [Header], banks: &mut [Bank], tone: Tone) -> (Lanes<2>, Lanes<2>) {
         // Headers meet at the collector.
-        for b in outlets.iter_mut() {
+        for b in banks.iter_mut() {
             let Some(p0) = b.pipes.first() else { continue };
-            let (mut num, mut den) = (p0.y * p0.out_b, p0.y);
             let back = p0.out_b;
-            for h in b.heads.iter().filter_map(|h| heads.get(*h)) {
-                num += h.pipe.y * h.pipe.out_f;
+            let (mut num, mut den) = (back * p0.y, p0.y);
+            for h in b.heads.iter().filter_map(|h| headers.get(*h)) {
+                num += h.pipe.out_f * h.pipe.y;
                 den += h.pipe.y;
             }
-            let pop = if noise_only { 0.0 } else { self.afterfire(b) };
-            b.pj = (2.0 * num + pop) / den;
+            let pop = self.afterfire(b);
+            b.pj = (num * 2.0 + Lanes([pop, 0.0])) / den;
             b.f_in = b.pj - back;
             for h in &b.heads {
-                if let Some(h) = heads.get_mut(*h) {
-                    h.pipe.send(h.pipe.out_b + h.pipe.z * h.u, b.pj - h.pipe.out_f);
-                    h.u_last = h.u;
+                if let Some(h) = headers.get_mut(*h) {
+                    h.pipe.send_lanes(h.pipe.out_b + h.u * h.pipe.z, b.pj - h.pipe.out_f);
+                    h.u_last = h.u.main();
                 }
             }
         }
 
         let sections = self.spec.exhaust.len();
-        let count = outlets.len() as f64;
+        let count = banks.len() as f64;
         for k in 0..sections.saturating_sub(1) {
-            let mut avg = 0.0;
-            for b in outlets.iter_mut() {
+            let mut avg = Lanes::default();
+            for b in banks.iter_mut() {
                 if let Some([p, q, ..]) = b.pipes.get(k..) {
-                    b.pj = 2.0 * (p.y * p.out_f + q.y * q.out_b) / (p.y + q.y);
+                    b.pj = (p.out_f * p.y + q.out_b * q.y) * 2.0 / (p.y + q.y);
                     avg += b.pj;
                 }
             }
-            avg /= count;
+            avg = avg / count;
             let mix = if self.spec.cross_after == Some(k) { self.spec.cross_mix } else { 0.0 };
-            for b in outlets.iter_mut() {
+            for b in banks.iter_mut() {
                 if let Some([p, q, ..]) = b.pipes.get_mut(k..) {
-                    let pj = b.pj + mix * (avg - b.pj);
-                    p.send(b.f_in, pj - p.out_f);
+                    let pj = b.pj + (avg - b.pj) * mix;
+                    p.send_lanes(b.f_in, pj - p.out_f);
                     b.f_in = pj - q.out_b;
                 }
             }
@@ -170,31 +148,28 @@ impl Engine {
 
         // The tailpipe tips.
         let inside = self.hiss_inside();
-        let (mut left, mut right) = (0.0, 0.0);
-        for (i, b) in outlets.iter_mut().enumerate() {
+        let (mut left, mut right) = (Lanes::default(), Lanes::default());
+        for b in banks {
             let Some((out_f, d)) = b.pipes.last().map(|p| (p.out_f, p.d)) else { continue };
             let low = b.tip.lp(out_f);
-            let back = -low * 0.88;
-            let mut rad = (out_f - low) * tone.burble + (0.12 - tone.held) * self.spec.deep * low;
+            let back = low * -0.88;
+            let mut rad = (out_f - low) * tone.burble + low * ((0.12 - tone.held) * self.spec.deep);
             if self.spec.idle_edge > 0.0 {
                 let idle = self.ease * (1.0 - smooth01((self.rpm() / self.spec.idle - 1.2) / 1.8));
-                rad += self.spec.idle_edge * idle * (0.22 * rad + b.edge.hp(rad));
+                rad += (rad * 0.22 + b.edge.hp(rad)) * (self.spec.idle_edge * idle);
             }
-            let nz = if noise_only {
-                self.banks.get(i).map_or(0.0, |b| b.tip_delta)
-            } else {
-                self.tip_noise(b, heads, (out_f, back), inside * d, tone)
-            };
+            let noise = self.tip_noise(b, headers, (out_f.main(), back.main()), inside * d, tone);
+            let nz = Lanes([noise, b.tip_delta]);
             // Hiss from inside the tailpipe takes on its sound.
             rad += nz * (1.0 - inside);
             b.f_in += nz * inside / tone.burble;
             if let Some(p) = b.pipes.last_mut() {
-                p.send(b.f_in, back);
+                p.send_lanes(b.f_in, back);
             }
             rad = b.air.lp(rad);
             if b.flight > 0.0 {
-                b.path.write(rad);
-                rad = b.path.read(b.flight);
+                b.path.write_lanes(rad);
+                rad = b.path.read_lanes(b.flight);
             }
             left += rad * b.pan_l;
             right += rad * b.pan_r;
@@ -206,7 +181,7 @@ impl Engine {
     fn tip_noise(
         &mut self,
         b: &mut Bank,
-        heads: &[Header],
+        headers: &[Header],
         (out_f, back): (f64, f64),
         inside: f64,
         tone: Tone,
@@ -226,8 +201,8 @@ impl Engine {
 
         // Follow the bank pulse up to the point where the noise enters the last pipe.
         let mut release = 0.0;
-        for h in b.heads.iter().filter_map(|h| heads.get(*h)) {
-            release += max(0.0, h.pipe.out_f);
+        for h in b.heads.iter().filter_map(|h| headers.get(*h)) {
+            release += max(0.0, h.pipe.out_far());
         }
         b.travel.write(release);
         let delay = max(1.0, (b.distance - inside) / (0.86 + 0.18 * self.heat));
