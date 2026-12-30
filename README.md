@@ -12,9 +12,12 @@ All of the physics and the sound design are theirs.
 | [`test/engine-sound`](test/engine-sound) | The library: no I/O, no threads, no dependencies |
 | [`test/engine-sound-cli`](test/engine-sound-cli) | Renders WAV files and checks the engines |
 
-**Status:** four-stroke petrol engines without a turbo work, with one preset, the Muscle V8. Two-strokes,
-rotaries, diesels, forced induction, propellers, the Fart Engine and the other 33 presets are still to come;
-until then `Engine::new` returns `SpecError::Unsupported` for them.
+All 34 engines of the original are here, under their original names: four-strokes, two-strokes, rotaries, diesels,
+turbos, superchargers, propellers and the Fart Engine. Their sound is the original's, bit for bit. The terminal
+dashboard, keyboard, gamepad and live audio output are not part of the port.
+
+On an i7-13700KF, one running engine takes 3 to 19 % of a core, depending on the model (the Muscle V8: 10 %), and
+less than 1 % when it is switched off. `cargo run --release -p engine-sound --example cost` measures yours.
 
 ### Use it
 
@@ -40,6 +43,7 @@ studio.render(&mut engine, &mut buffer);
 ```shell
 cargo run --release -p engine-sound-cli -- --render 1 v8.wav 45     # 45 s of engine 1 from outside
 cargo run --release -p engine-sound-cli -- --render 1 v8.wav 45 2   # from the cabin (1 = engine bay)
+cargo run --release -p engine-sound-cli -- --render-all wavs 45     # every engine
 cargo run --release -p engine-sound-cli -- --test                   # check every engine
 ```
 
@@ -52,7 +56,8 @@ tools\cpp-ref\build.ps1 -Source <clone>\firing-order.cpp
 cargo test -p engine-sound --test reference -- --ignored --nocapture
 ```
 
-Every sample must have the same bits as the original's.
+This renders every engine from all three microphones, and every sample must have the same bits as the original's.
+It takes a few minutes and 2 GB in `local/ref`; `-Engines 1,15` and `ENGINE_SOUND_ENGINES=1,15` pick a few.
 
 ## Licence
 
